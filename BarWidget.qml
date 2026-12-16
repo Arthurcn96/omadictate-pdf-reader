@@ -85,7 +85,9 @@ BarWidget {
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  implicitWidth: barRow.implicitWidth + Style.space(14)
+  readonly property bool hasTicker: showTicker && tickerRow.implicitWidth > 0
+
+  implicitWidth: hasTicker ? iconButton.implicitWidth + Style.space(4) + Math.min(Style.space(230), tickerRow.implicitWidth) : iconButton.implicitWidth
   implicitHeight: barSize
 
   function applyView(view) {
@@ -163,29 +165,29 @@ BarWidget {
     }
   }
 
-  Item {
-    id: button
-    anchors.fill: parent
-  }
-
   Row {
     id: barRow
     anchors.centerIn: parent
-    spacing: Style.space(6)
+    spacing: Style.space(4)
 
-    Image {
+    BarIconButton {
+      id: iconButton
       anchors.verticalCenter: parent.verticalCenter
-      width: 18
-      height: 18
-      source: Qt.resolvedUrl("assets/omadictate-pdf-reader.png")
-      fillMode: Image.PreserveAspectFit
-      smooth: true
+      bar: root.bar
+      text: "󰈙"
+      tooltipText: root.hasDoc
+        ? root.bookTitle + " · " + root.subtitleText
+        : strings.t("tooltip")
+      onPressed: function(mouseButton) {
+        if (mouseButton === Qt.RightButton) root.openBigApp()
+        else root.togglePopup()
+      }
     }
 
     Item {
-      visible: root.showTicker
+      visible: root.hasTicker
       anchors.verticalCenter: parent.verticalCenter
-      width: root.showTicker ? Math.min(Style.space(230), tickerRow.implicitWidth) : 0
+      width: root.hasTicker ? Math.min(Style.space(230), tickerRow.implicitWidth) : 0
       height: 18
       clip: true
 
@@ -305,7 +307,7 @@ BarWidget {
 
   PopupCard {
     id: popup
-    anchorItem: root
+    anchorItem: iconButton
     bar: root.bar
     owner: root
     open: root.popupOpen
