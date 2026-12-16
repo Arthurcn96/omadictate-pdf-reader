@@ -1586,6 +1586,11 @@ class OmadictateApp(Adw.Application):
         self.waiting_page = index
         self.active_highlights = []
         self.last_highlight_index = None
+        # Reading always starts at the beginning of the page's text again.
+        self.text_cursor = 0
+        self.active_phrase_index = 0 if self.text_phrases else None
+        self.active_word_indices = set()
+        self.render_lyrics()
         self.set_play_face(False)
         self.set_controls()
         self.title_widget.set_subtitle(_t("analyzing").format(n=index + 1))
@@ -1815,13 +1820,15 @@ class OmadictateApp(Adw.Application):
         if active_index == self.last_highlight_index:
             return GLib.SOURCE_CONTINUE
         self.last_highlight_index = active_index
+        if active_index is None:
+            return GLib.SOURCE_CONTINUE
+        highlight = self.active_highlights[active_index]
         if self.view_mode == "pdf":
-            if active_index is None:
-                self.active_rects = ()
-            else:
-                self.active_rects = self.active_highlights[active_index].rects
+            self.active_rects = highlight.rects
             if self.highlight_layer:
                 self.highlight_layer.queue_draw()
+        else:
+            self.apply_text_highlight(highlight.text)
         return GLib.SOURCE_CONTINUE
 
     def on_play_clicked(self, *_args) -> None:
@@ -2013,9 +2020,10 @@ class OmadictateApp(Adw.Application):
         elif event == "timing":
             run_id, page_index, highlight = payload
             if run_id == self.read_generation and self.active_page == page_index:
+                # Boundaries arrive ahead of the audio, so they are only
+                # stored here. update_timed_highlight applies them according
+                # to the actual playback position.
                 self.active_highlights.append(highlight)
-                if self.view_mode == "text":
-                    self.apply_text_highlight(highlight.text)
         elif event == "stream-error":
             run_id, _page_index, error = payload
             if run_id == self.read_generation and self.reading:
