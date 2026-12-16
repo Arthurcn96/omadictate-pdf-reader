@@ -323,6 +323,10 @@ class OmadictateApp(Adw.Application):
         self.page_image_scale = (1.0, 1.0)
         self.highlight_layer: Gtk.DrawingArea | None = None
         self.active_rects: tuple[tuple[float, float, float, float], ...] = ()
+        self.scroll_anim_source = 0
+        self.scroll_anim_start = 0.0
+        self.scroll_anim_target = 0.0
+        self.scroll_anim_start_time = 0
 
         self.lyric_slots: list[Gtk.Label] = []
         self.text_phrases: list[dict] = []
@@ -593,6 +597,8 @@ class OmadictateApp(Adw.Application):
         # never impose a minimum window size while reading.
         self.stack.set_hhomogeneous(False)
         self.stack.set_vhomogeneous(False)
+        self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+        self.stack.set_transition_duration(220)
 
         status = Adw.StatusPage()
         status.set_icon_name("folder-documents-symbolic")
@@ -1128,8 +1134,6 @@ class OmadictateApp(Adw.Application):
             return
         if self.view_mode == mode:
             return
-        if self.reading:
-            self.stop_reading(None, update_status=False)
         self.view_mode = mode
         self.store.settings["view"] = mode
         self.store.save()
@@ -1151,6 +1155,10 @@ class OmadictateApp(Adw.Application):
         else:
             self.stack.set_visible_child_name("text")
             self.ensure_text_page(self.current_page)
+            self.sync_text_to_playback()
+        if mode == "pdf" and self.reading:
+            # Redraw the active rects on the newly shown page.
+            self.last_highlight_index = None
         self.set_controls()
 
     def on_page_entry(self, entry: Gtk.Entry) -> None:
@@ -1333,9 +1341,81 @@ class OmadictateApp(Adw.Application):
             payload = (token, document_token, page_index, b"", 1.0, 1.0, str(error))
         self.events.put(("page-rendered", payload))
 
+    def cancel_pdf_scroll_animation(self) -> None:
+        if self.scroll_anim_source:
+            GLib.source_remove(self.scroll_anim_source)
+            self.scroll_anim_source = 0
+
+    def animate_pdf_scroll(self, target: float) -> None:
+        adjustment = self.pdf_scroll.get_vadjustment()
+        page_size = adjustment.get_page_size()
+        upper = max(adjustment.get_lower(), adjustment.get_upper() - page_size)
+        target = max(adjustment.get_lower(), min(upper, target))
+        current = adjustment.get_value()
+        if abs(target - current) < 2.0:
+            return
+        self.cancel_pdf_scroll_animation()
+        self.scroll_anim_start = current
+        self.scroll_anim_target = target
+        self.scroll_anim_start_time = GLib.get_monotonic_time()
+        self.scroll_anim_source = GLib.timeout_add(16, self._step_pdf_scroll)
+
+    def _step_pdf_scroll(self) -> bool:
+        adjustment = self.pdf_scroll.get_vadjustment()
+        elapsed = (GLib.get_monotonic_time() - self.scroll_anim_start_time) / 1_000_000
+        progress = min(1.0, elapsed / 0.32)
+        eased = 1.0 - (1.0 - progress) ** 3
+        value = self.scroll_anim_start + (
+            self.scroll_anim_target - self.scroll_anim_start
+        ) * eased
+        adjustment.set_value(value)
+        if progress >= 1.0:
+            self.scroll_anim_source = 0
+            return GLib.SOURCE_REMOVE
+        return GLib.SOURCE_CONTINUE
+
+    def keep_active_in_view(
+        self, rects: tuple[tuple[float, float, float, float], ...]
+    ) -> None:
+        """Keep the highlighted line near the middle of the PDF viewport."""
+        if (
+            self.view_mode != "pdf"
+            or not rects
+            or self.page_image_index is None
+            or self.active_page is None
+            or self.page_image_index != self.active_page
+        ):
+            return
+        adjustment = self.pdf_scroll.get_vadjustment()
+        page_size = adjustment.get_page_size()
+        if page_size <= 0:
+            page_size = float(self.pdf_scroll.get_height())
+        if page_size <= 0:
+            return
+        y_scale = self.page_image_scale[1]
+        margin_top = 18.0  # viewer_box top margin
+        tops = [rect[1] for rect in rects]
+        bottoms = [rect[3] for rect in rects]
+        line_top = min(tops) * y_scale + margin_top
+        line_bottom = max(bottoms) * y_scale + margin_top
+        content_y = (line_top + line_bottom) / 2.0
+
+        focus_ratio = 0.46
+        value = adjustment.get_value()
+        visible_focus = value + page_size * focus_ratio
+        comfort_band = page_size * 0.18
+        too_high = line_top < value + page_size * 0.16
+        too_low = line_bottom > value + page_size * 0.74
+        far_from_focus = abs(content_y - visible_focus) > comfort_band
+        if not (too_high or too_low or far_from_focus):
+            return
+        target = content_y - page_size * focus_ratio
+        self.animate_pdf_scroll(target)
+
     def display_page_image(
         self, page_index: int, image: bytes, x_scale: float, y_scale: float
     ) -> None:
+        self.cancel_pdf_scroll_animation()
         texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(image))
         picture = Gtk.Picture.new_for_paintable(texture)
         picture.set_can_shrink(False)
@@ -1512,7 +1592,7 @@ class OmadictateApp(Adw.Application):
             self.active_word_indices = set()
             self.render_lyrics()
 
-    def apply_text_highlight(self, spoken: str) -> None:
+    def apply_text_highlight(self, spoken: str, render: bool = True) -> None:
         if not self.text_token_index:
             return
         tokens = _tokens(spoken)
@@ -1536,7 +1616,39 @@ class OmadictateApp(Adw.Application):
             self.text_token_index[start_index + k][2]
             for k in range(len(tokens))
         }
-        self.render_lyrics()
+        if render:
+            self.render_lyrics()
+
+    def current_highlight_index(self) -> int | None:
+        if not self.player or not self.active_highlights:
+            return None
+        ok, position = self.player.query_position(Gst.Format.TIME)
+        if not ok:
+            return None
+        seconds = position / Gst.SECOND
+        for index, item in enumerate(self.active_highlights):
+            if item.start <= seconds < item.end:
+                return index
+        return None
+
+    def sync_text_to_playback(self) -> None:
+        """Apply all highlights up to the current audio position at once.
+
+        Used when jumping from PDF to Text while reading, so the lyric view
+        opens already on the phrase being spoken.
+        """
+        if not self.reading or self.active_page is None:
+            return
+        active_index = self.current_highlight_index()
+        if active_index is None:
+            return
+        self.text_cursor = 0
+        self.active_phrase_index = 0 if self.text_phrases else None
+        self.active_word_indices = set()
+        for index, item in enumerate(self.active_highlights[: active_index + 1]):
+            self.apply_text_highlight(
+                item.text, render=index == active_index
+            )
 
     # ------------------------------------------------------------- reading --
 
@@ -1827,6 +1939,7 @@ class OmadictateApp(Adw.Application):
             self.active_rects = highlight.rects
             if self.highlight_layer:
                 self.highlight_layer.queue_draw()
+            self.keep_active_in_view(highlight.rects)
         else:
             self.apply_text_highlight(highlight.text)
         return GLib.SOURCE_CONTINUE
@@ -1886,6 +1999,7 @@ class OmadictateApp(Adw.Application):
     def stop_reading(self, _button, update_status: bool = True) -> None:
         self.read_generation += 1
         self.cancel.set()
+        self.cancel_pdf_scroll_animation()
         self.release_player()
         self.reading = False
         self.paused = False
@@ -1905,6 +2019,7 @@ class OmadictateApp(Adw.Application):
                 self.ensure_text_page(self.current_page)
 
     def finish_reading(self) -> None:
+        self.cancel_pdf_scroll_animation()
         self.release_player()
         self.reading = False
         self.paused = False
