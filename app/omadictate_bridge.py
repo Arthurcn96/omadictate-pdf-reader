@@ -169,7 +169,11 @@ def create_stream_pipeline() -> tuple[Gst.Pipeline, Gst.Element]:
     )
     source.set_property("format", Gst.Format.TIME)
     source.set_property("block", True)
-    source.set_property("max-bytes", 1024 * 1024)
+    # 1 s of 24 kHz mono s16 = 48 kB; 64 kB is ~1.3 s of lead. A larger queue
+    # let audio play while the streamer was still handing buffers over, so a
+    # normal push could stall it for seconds on a big chunk.
+    source.set_property("max-bytes", 64 * 1024)
+    source.set_property("max-latency", 0)
     for element in (source, decoder, convert, resample, sink):
         pipeline.add(element)
     source.link(decoder)
