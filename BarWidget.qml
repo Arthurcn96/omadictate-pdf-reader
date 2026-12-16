@@ -31,32 +31,107 @@ BarWidget {
   property bool bridgeFailed: false
   property bool pendingOpenApp: false
 
-  readonly property var tickerWords: {
-    var out = ["", "", "", "", ""]
-    if (!root.reading) return out
+  readonly property real tickerWidth: Style.space(200)
+  readonly property real tickerHalf: tickerWidth / 2
+  readonly property real tickerGap: Style.space(5)
+
+  // Measure words with the real bar font so the strip can be built from
+  // pixel widths instead of a fixed word count.
+  readonly property var tickerMetricsModel: {
     var source = root.lines || []
-    var flat = []
+    var list = []
+    for (var i = 0; i < source.length; i++) {
+      var line = source[i] || []
+      for (var j = 0; j < line.length; j++) {
+        var t = String(line[j][0])
+        if (t !== "") list.push(t)
+      }
+    }
+    return list
+  }
+
+  readonly property string tickerMeasureKey: tickerMetricsModel.join("\n") + "|" + (root.bar ? String(root.bar.fontFamily) : "")
+  property var tickerMetrics: ({})
+  property string tickerLayoutKey: ""
+
+  function refreshTickerMetrics() {
+    var words = root.tickerMetricsModel
+    var measure = tickerMeasure
+    var out = {}
+    for (var i = 0; i < words.length; i++) {
+      var w = String(words[i])
+      out[w] = measure.widthFor(w)
+    }
+    root.tickerMetrics = out
+    root.rebuildTickerLayout()
+  }
+
+  function rebuildTickerLayout() {
+    var source = root.lines || []
+    var tokens = []
     var active = -1
     for (var i = 0; i < source.length; i++) {
       var line = source[i] || []
       for (var j = 0; j < line.length; j++) {
-        flat.push(String(line[j][0]))
-        if (line[j][1] === true) active = flat.length - 1
+        tokens.push({ text: String(line[j][0]), active: line[j][1] === true })
+        if (line[j][1] === true) active = tokens.length - 1
       }
     }
-    if (active < 0) return out
-    for (var slot = 0; slot < 5; slot++) {
-      var index = active + slot - 2
-      if (index >= 0 && index < flat.length) out[slot] = flat[index]
+    if (!root.reading || !root.barTicker || active < 0 || tokens[active].text === "") {
+      root.tickerLayout = { ok: false, active: 0, activeWord: "", activeWidth: 0, tokens: [], offsets: {} }
+      return
     }
-    return out
+    var metrics = root.tickerMetrics
+    var word = tokens[active].text
+    var activeWidth = metrics[word] !== undefined ? metrics[word] : tickerMeasure.widthFor(word)
+    var offsets = {}
+    offsets[String(active)] = -activeWidth / 2
+    // Walk left and right from the active word, keeping every word whose
+    // box fits inside the fixed strip; the active word stays centered and
+    // the surrounding text keeps its true width, so nothing stretches.
+    var edge = -activeWidth / 2
+    for (var k = active - 1; k >= 0; k--) {
+      var w = tokens[k].text
+      if (w === "") continue
+      var width = metrics[w] !== undefined ? metrics[w] : tickerMeasure.widthFor(w)
+      var left = edge - root.tickerGap - width
+      if (left < -root.tickerHalf) break
+      offsets[String(k)] = left
+      edge = left
+    }
+    edge = activeWidth / 2
+    for (var m = active + 1; m < tokens.length; m++) {
+      var w2 = tokens[m].text
+      if (w2 === "") continue
+      var width2 = metrics[w2] !== undefined ? metrics[w2] : tickerMeasure.widthFor(w2)
+      var left2 = edge + root.tickerGap
+      if (left2 + width2 > root.tickerHalf) break
+      offsets[String(m)] = left2
+      edge = left2 + width2
+    }
+    root.tickerLayout = {
+      ok: true,
+      active: active,
+      activeWord: word,
+      activeWidth: activeWidth,
+      tokens: tokens,
+      offsets: offsets,
+    }
   }
 
-  readonly property bool showTicker: {
-    if (root.vertical || !root.reading || !root.barTicker) return false
-    var words = root.tickerWords
-    return words[2] !== ""
-  }
+  property var tickerLayout: ({ ok: false, active: 0, activeWord: "", activeWidth: 0, tokens: [], offsets: {} })
+
+  onLinesChanged: rebuildTickerLayout()
+  onReadingChanged: rebuildTickerLayout()
+  onBarTickerChanged: rebuildTickerLayout()
+  onTickerMeasureKeyChanged: refreshTickerMetrics()
+  Component.onCompleted: refreshTickerMetrics()
+
+  readonly property bool showTicker: tickerLayout.ok
+  readonly property bool hasTicker: showTicker
+
+  implicitWidth: hasTicker ? iconButton.implicitWidth + Style.space(6) + tickerWidth : iconButton.implicitWidth
+  implicitHeight: barSize
 
   readonly property bool hasLines: {
     var source = root.lines || []
@@ -84,11 +159,6 @@ BarWidget {
   }
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
-
-  readonly property bool hasTicker: showTicker && tickerRow.implicitWidth > 0
-
-  implicitWidth: hasTicker ? iconButton.implicitWidth + Style.space(4) + Math.min(Style.space(230), tickerRow.implicitWidth) : iconButton.implicitWidth
-  implicitHeight: barSize
 
   function applyView(view) {
     root.bridgeFailed = false
@@ -185,30 +255,60 @@ BarWidget {
     }
 
     Item {
+      id: ticker
       visible: root.hasTicker
       anchors.verticalCenter: parent.verticalCenter
-      width: root.hasTicker ? Math.min(Style.space(230), tickerRow.implicitWidth) : 0
-      height: 18
+      width: root.hasTicker ? root.tickerWidth : 0
+      height: 20
       clip: true
 
-      Row {
-        id: tickerRow
-        anchors.centerIn: parent
-        spacing: Style.space(4)
+      readonly property var layout: root.tickerLayout
+      readonly property real activeWidth: layout.ok ? layout.activeWidth : 0
+      readonly property real leftEdge: activeWidth / 2
 
-        Repeater {
-          model: root.showTicker ? root.tickerWords : []
-          delegate: Text {
-            required property string modelData
-            required property int index
-            textFormat: Text.PlainText
-            text: modelData
-            visible: modelData !== ""
-            color: index === 2 ? root.highlightColor : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
-            font.family: root.bar ? root.bar.fontFamily : Style.font.family
-            font.pixelSize: Style.font.body
-            font.bold: index === 2
-          }
+      Text {
+        id: activeWordText
+        visible: root.showTicker
+        textFormat: Text.PlainText
+        text: root.showTicker ? ticker.layout.activeWord : ""
+        color: root.highlightColor
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.body
+        font.bold: true
+        x: Math.round((ticker.width - activeWordText.implicitWidth) / 2)
+        anchors.verticalCenter: parent.verticalCenter
+      }
+
+      Repeater {
+        model: root.showTicker ? ticker.layout.tokens : []
+        delegate: Text {
+          required property var modelData
+          required property int index
+          readonly property bool isActive: root.tickerLayout.ok && index === root.tickerLayout.active
+          readonly property var offsetLeft: root.tickerLayout.ok ? root.tickerLayout.offsets[String(index)] : undefined
+          visible: !isActive && offsetLeft !== undefined
+          textFormat: Text.PlainText
+          text: modelData.text
+          color: root.bar ? root.bar.barForeground : Commons.Color.foreground
+          opacity: 0.62
+          font.family: root.bar ? root.bar.fontFamily : Style.font.family
+          font.pixelSize: Style.font.body
+          x: offsetLeft !== undefined ? Math.round(ticker.width / 2 + offsetLeft) : 0
+          anchors.verticalCenter: parent.verticalCenter
+        }
+      }
+
+      TextMetrics {
+        id: tickerMeasure
+        font.family: root.bar ? root.bar.fontFamily : Style.font.family
+        font.pixelSize: Style.font.body
+        font.bold: true
+        function widthFor(text) {
+          var saved = this.text
+          this.text = String(text)
+          var w = this.width
+          this.text = saved
+          return w
         }
       }
     }
