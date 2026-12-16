@@ -87,6 +87,7 @@ DEFAULT_SETTINGS = {
     "color": 0,
     "skip_graphics": False,
     "skip_line_numbers": False,
+    "bar_ticker": True,
     "view": "pdf",
     "library_folder": "",
 }
@@ -131,6 +132,7 @@ highlighting each word as it goes.",
         "skip": "Skip",
         "skip_graphics": "Charts / figures",
         "skip_line_numbers": "Line numbers",
+        "bar_ticker": "Showing the 5 spoken words in the bar",
         "view_pdf": "PDF",
         "view_text": "Text",
         "zoom_out": "Zoom out",
@@ -192,6 +194,7 @@ destacando cada palavra conforme fala.",
         "skip": "Pular",
         "skip_graphics": "Gráficos / figuras",
         "skip_line_numbers": "Números de linha",
+        "bar_ticker": "Mostrar as 5 palavras faladas na barra",
         "view_pdf": "PDF",
         "view_text": "Texto",
         "zoom_out": "Diminuir zoom",
@@ -594,6 +597,11 @@ class OmadictateApp(Adw.Application):
         self.skip_line_numbers.set_active(bool(self.store.settings["skip_line_numbers"]))
         self.skip_line_numbers.connect("notify::active", self.on_skip_changed)
         box.append(self.switch_row(_t("skip_line_numbers"), self.skip_line_numbers))
+
+        self.bar_ticker = Gtk.Switch()
+        self.bar_ticker.set_active(bool(self.store.settings["bar_ticker"]))
+        self.bar_ticker.connect("notify::active", self.on_skip_changed)
+        box.append(self.switch_row(_t("bar_ticker"), self.bar_ticker))
 
         # Library folder
         box.append(form_label(_t("library_folder")))
@@ -1173,6 +1181,7 @@ class OmadictateApp(Adw.Application):
     def on_skip_changed(self, *_args) -> None:
         self.store.settings["skip_graphics"] = bool(self.skip_graphics.get_active())
         self.store.settings["skip_line_numbers"] = bool(self.skip_line_numbers.get_active())
+        self.store.settings["bar_ticker"] = bool(self.bar_ticker.get_active())
         self.store.save()
 
     def on_view_toggled(self, button: Gtk.ToggleButton, mode: str) -> None:

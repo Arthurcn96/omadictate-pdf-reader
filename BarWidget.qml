@@ -20,6 +20,7 @@ BarWidget {
   property string bookTitle: ""
   property string docPath: ""
   property color highlightColor: "#FFD166"
+  property bool barTicker: true
   property int pageNumber: 0
   property int pageTotal: 0
   property bool reading: false
@@ -52,7 +53,7 @@ BarWidget {
   }
 
   readonly property bool showTicker: {
-    if (root.vertical || !root.reading) return false
+    if (root.vertical || !root.reading || !root.barTicker) return false
     var words = root.tickerWords
     return words[2] !== ""
   }
@@ -93,6 +94,7 @@ BarWidget {
     root.bookTitle = String(view.title || "")
     root.docPath = String(view.path || "")
     root.highlightColor = String(view.highlightColor || "#FFD166")
+    root.barTicker = view.barTicker !== false
     root.pageNumber = Number(view.page || 0)
     root.pageTotal = Number(view.total || 0)
     root.reading = view.reading === true

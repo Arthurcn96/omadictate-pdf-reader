@@ -48,6 +48,7 @@ DEFAULT_SETTINGS = {
     "color": 0,
     "skip_graphics": False,
     "skip_line_numbers": False,
+    "bar_ticker": True,
     "view": "pdf",
     "library_folder": "",
 }
@@ -473,6 +474,7 @@ class Bridge:
             "type": "view",
             "hasDoc": self.pdf_path is not None,
             "highlightColor": HIGHLIGHT_COLORS[color_index],
+            "barTicker": bool(self.settings.get("bar_ticker", True)),
             "title": self.title,
             "path": str(self.pdf_path) if self.pdf_path else "",
             "page": self.current_page + 1 if self.pdf_path else 0,
