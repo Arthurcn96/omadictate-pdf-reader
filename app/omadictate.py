@@ -900,9 +900,16 @@ class OmadictateApp(Adw.Application):
         transport_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         transport_group.set_valign(Gtk.Align.CENTER)
         self.play_button = Gtk.Button()
-        self.play_content = self.button_content("media-playback-start-symbolic", _t("play"))
-        self.play_label = self.play_content.get_last_child()
-        self.play_label.add_css_class("play-label")
+        self.play_content = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
+        self.play_content.append(Gtk.Image.new_from_icon_name("media-playback-start-symbolic"))
+        self.play_label = Gtk.Label(label=_t("play"))
+        self.play_label.set_margin_start(8)
+        self.play_revealer = Gtk.Revealer()
+        self.play_revealer.set_transition_type(Gtk.RevealerTransitionType.SLIDE_LEFT)
+        self.play_revealer.set_transition_duration(220)
+        self.play_revealer.set_reveal_child(True)
+        self.play_revealer.set_child(self.play_label)
+        self.play_content.append(self.play_revealer)
         self.play_button.set_child(self.play_content)
         self.play_button.set_tooltip_text(_t("play"))
         self.play_button.add_css_class("accent-button")
@@ -1772,13 +1779,13 @@ class OmadictateApp(Adw.Application):
 
         Stop (or reaching the end) restores it.
         """
-        if not hasattr(self, "play_label"):
+        if not hasattr(self, "play_revealer"):
             return
         if visible:
-            self.play_label.remove_css_class("play-hidden")
+            self.play_revealer.set_reveal_child(True)
             self.play_button.set_tooltip_text(_t("play"))
         else:
-            self.play_label.add_css_class("play-hidden")
+            self.play_revealer.set_reveal_child(False)
             self.play_button.set_tooltip_text(_t("resume"))
 
     def stop_reading(self, _button, update_status: bool = True) -> None:
@@ -1977,8 +1984,6 @@ class OmadictateApp(Adw.Application):
                     font-weight: 600;
                 }}
                 .accent-button:hover {{ background-color: {foreground}; }}
-                .play-label {{ transition: opacity 240ms ease; opacity: 1; }}
-                .play-label.play-hidden {{ opacity: 0; }}
                 textview.reading {{ background-color: {background}; color: {foreground}; }}
                 textview.reading > text {{ font-size: 14pt; }}
                 .book-tile {{ padding: 8px; border-radius: 10px; background: alpha({selection}, 0.35); }}
