@@ -1,6 +1,6 @@
 # Omadictate PDF reader
 
-An Omarchy bar launcher and GTK 4 PDF reader. It offers ten Microsoft Edge neural voices, live word/sentence highlighting, chart/figure and line-number skip filters, Flea file picking, and drag-and-drop.
+An Omarchy bar widget and GTK 4 PDF reader. The popup opens straight into the compact text-only reader with the last book on its saved page; the full window also shows the PDF pages. It offers ten Microsoft Edge neural voices, live word/sentence highlighting, and chart/figure and line-number skip filters.
 
 <p align="center"><img src="preview.png" alt="Omadictate PDF reader app icon" width="256"></p>
 
@@ -17,7 +17,7 @@ cd ~/.config/omarchy/plugins/neotech3000.omadictate-pdf-reader
 omarchy plugin enable neotech3000.omadictate-pdf-reader
 ```
 
-Click **PDF** in the Omarchy bar, or search for **Omadictate PDF reader** in the app launcher. The app installer is user-local and does not use `sudo`.
+Click the book icon in the Omarchy bar to open the small text-only reader popup, or right-click it (or use the **Open app** button) for the full window. You can also search for **Omadictate PDF reader** in the app launcher. The app installer is user-local and does not use `sudo`.
 
 ### Dependencies
 
@@ -27,8 +27,10 @@ Omarchy supplies GTK 4, PyGObject, and GStreamer. MP3 playback needs the GStream
 
 - Ten curated US and UK neural voices in a dropdown.
 - Audio streams to playback as it is generated, with pause/resume.
-- Embedded PDF viewer with word or sentence highlights and five highlight colors.
-- Background layout analysis of the next page while the current page is being read. It waits until narration starts and runs at reduced CPU priority to help avoid audio underruns.
+- Compact lyric-style text view in both the bar popup and the full window, with the spoken word in the accent color and neighbouring sentences faded.
+- Embedded PDF viewer with word or sentence highlights and five highlight colors. Switching between PDF and text keeps the same audio playing.
+- Opens PDFs immediately and extracts page layout in the background, starting with the current page. OCR runs only when a page needs it, at reduced CPU priority to help avoid audio underruns.
+- The bar popup stays open in the text view and keeps reading when closed; the full app has the PDF view, settings, and library folders.
 - Optional **Charts / figures** and **Line numbers** skip filters. Ordinary numbered lists are intended to remain intact.
 - Uses the active Omarchy theme and the system GTK font settings.
 

@@ -253,7 +253,11 @@ class Store:
     """Tiny JSON store: settings + last page per absolute file path."""
 
     def __init__(self) -> None:
-        self.data: dict = {"settings": dict(DEFAULT_SETTINGS), "documents": {}}
+        self.data: dict = {
+            "settings": dict(DEFAULT_SETTINGS),
+            "documents": {},
+            "last_document": "",
+        }
         self._load()
 
     def _load(self) -> None:
@@ -274,6 +278,9 @@ class Store:
                     if isinstance(entry, dict) and isinstance(entry.get("page"), int):
                         clean[str(path)] = {"page": max(0, entry["page"])}
                 self.data["documents"] = clean
+            last = raw.get("last_document")
+            if isinstance(last, str):
+                self.data["last_document"] = last
 
     def save(self) -> None:
         try:
@@ -296,6 +303,13 @@ class Store:
         if isinstance(entry, dict) and entry.get("page") == page:
             return
         self.data["documents"][path] = {"page": int(page)}
+        self.save()
+
+    def remember_document(self, path: str) -> None:
+        if self.data.get("last_document") == path:
+            return
+        self.data["last_document"] = str(path)
+        self.data.setdefault("documents", {}).setdefault(str(path), {"page": 0})
         self.save()
 
 
@@ -1226,6 +1240,7 @@ class OmadictateApp(Adw.Application):
         self.document_token += 1
         token = self.document_token
         self.pdf_path = path
+        self.store.remember_document(str(path))
         self.pages = []
         self.page_analyses.clear()
         self.analysis_inflight.clear()

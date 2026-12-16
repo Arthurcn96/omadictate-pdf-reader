@@ -134,6 +134,16 @@ def _extract_page_data(page: pymupdf.Page) -> PageData:
     return PageData(float(page.rect.width), float(page.rect.height), tuple(words), text)
 
 
+def page_count(pdf_path: str | Path) -> int:
+    with pymupdf.open(str(pdf_path)) as document:
+        return len(document)
+
+
+def extract_page(pdf_path: str | Path, page_index: int) -> PageData:
+    with pymupdf.open(str(pdf_path)) as document:
+        return _extract_page_data(document[int(page_index)])
+
+
 def load_document(
     pdf_path: str | Path,
     progress: Callable[[int, int], None] | None = None,

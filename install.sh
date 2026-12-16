@@ -8,6 +8,8 @@ DESKTOP_DIR="${HOME}/.local/share/applications"
 DESKTOP_ID="io.github.neotech3000.omadictatepdfreader"
 DESKTOP_FILE="$DESKTOP_DIR/$DESKTOP_ID.desktop"
 OLD_DESKTOP_FILE="$DESKTOP_DIR/omadictate-pdf-reader.desktop"
+PLUGIN_ID="neotech3000.omadictate-pdf-reader"
+PLUGIN_DIR="${HOME}/.config/omarchy/plugins/$PLUGIN_ID"
 PYTHON="${PYTHON:-/usr/bin/python3}"
 VENV_DIR="${OMADICTATE_VENV:-$APP_DIR/venv}"
 
@@ -26,8 +28,9 @@ if Gst.ElementFactory.find("playbin") is None or Gst.ElementFactory.find("mpg123
     raise SystemExit("GStreamer MP3 playback plugins are missing; install gst-plugins-good.")
 PY
 
-mkdir -p "$APP_DIR" "$BIN_DIR" "$DESKTOP_DIR"
-install -m 644 "$ROOT_DIR/app/pdf-reader-app.py" "$APP_DIR/pdf-reader-app.py"
+mkdir -p "$APP_DIR" "$BIN_DIR" "$DESKTOP_DIR" "$PLUGIN_DIR"
+install -m 644 "$ROOT_DIR/app/omadictate.py" "$APP_DIR/omadictate.py"
+install -m 644 "$ROOT_DIR/app/omadictate_bridge.py" "$APP_DIR/omadictate_bridge.py"
 install -m 644 "$ROOT_DIR/app/pdf_read_aloud_engine.py" "$APP_DIR/pdf_read_aloud_engine.py"
 install -m 644 "$ROOT_DIR/app/requirements.txt" "$APP_DIR/requirements.txt"
 install -m 644 "$ROOT_DIR/assets/omadictate-pdf-reader.png" "$APP_DIR/app-icon.png"
@@ -35,13 +38,27 @@ install -m 644 "$ROOT_DIR/assets/omadictate-pdf-reader.png" "$APP_DIR/app-icon.p
 if [[ ! -x "$VENV_DIR/bin/python" ]]; then
   "$PYTHON" -m venv --system-site-packages "$VENV_DIR"
 fi
-"$VENV_DIR/bin/python" -m pip install --disable-pip-version-check -r "$APP_DIR/requirements.txt"
+"$VENV_DIR/bin/python" -m pip install --disable-pip-version-check -q -r "$APP_DIR/requirements.txt"
 
 cat >"$BIN_DIR/omadictate-pdf-reader" <<EOF
 #!/usr/bin/env bash
-exec "$VENV_DIR/bin/python" "$APP_DIR/pdf-reader-app.py" "\$@"
+exec "$VENV_DIR/bin/python" "$APP_DIR/omadictate.py" "\$@"
 EOF
 chmod 755 "$BIN_DIR/omadictate-pdf-reader"
+
+cat >"$BIN_DIR/omadictate-bridge" <<EOF
+#!/usr/bin/env bash
+exec "$VENV_DIR/bin/python" "$APP_DIR/omadictate_bridge.py" "\$@"
+EOF
+chmod 755 "$BIN_DIR/omadictate-bridge"
+
+# Install the bar widget plugin files.
+install -m 644 "$ROOT_DIR/manifest.json" "$PLUGIN_DIR/manifest.json"
+install -m 644 "$ROOT_DIR/BarWidget.qml" "$PLUGIN_DIR/BarWidget.qml"
+rm -rf "$PLUGIN_DIR/i18n" "$PLUGIN_DIR/assets"
+mkdir -p "$PLUGIN_DIR/i18n" "$PLUGIN_DIR/assets"
+install -m 644 "$ROOT_DIR"/i18n/*.json "$PLUGIN_DIR/i18n/"
+install -m 644 "$ROOT_DIR"/assets/* "$PLUGIN_DIR/assets/"
 
 cat >"$DESKTOP_DIR/omadictate-pdf-reader.desktop" <<EOF
 [Desktop Entry]
@@ -65,4 +82,4 @@ if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database "$DESKTOP_DIR" >/dev/null 2>&1 || true
 fi
 
-echo "Installed Omadictate PDF reader. Search for it in the app launcher, or click the PDF bar widget."
+echo "Installed Omadictate PDF reader (desktop app + bar widget)."

@@ -1,0 +1,18 @@
+{
+  "tooltip": "Ler em voz alta",
+  "read": "Ler",
+  "pause": "Pausar",
+  "resume": "Continuar",
+  "stop": "Parar",
+  "openApp": "Abrir app",
+  "openAppTooltip": "Abrir a janela completa do Omadictate",
+  "loading": "Carregando…",
+  "analyzing": "Preparando…",
+  "reading": "Lendo",
+  "paused": "Pausado",
+  "ready": "Pronto",
+  "empty": "Nenhum livro aberto",
+  "error": "Não foi possível abrir este livro",
+  "noBook": "Abra um PDF no Omadictate e ele aparece aqui.",
+  "pageStatus": "Página %1 de %2 · %3"
+}
