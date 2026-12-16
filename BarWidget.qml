@@ -29,6 +29,33 @@ BarWidget {
   property var lines: [[], [], [], [], []]
   property bool bridgeFailed: false
 
+  readonly property var tickerWords: {
+    var out = ["", "", "", "", ""]
+    if (!root.reading) return out
+    var source = root.lines || []
+    var flat = []
+    var active = -1
+    for (var i = 0; i < source.length; i++) {
+      var line = source[i] || []
+      for (var j = 0; j < line.length; j++) {
+        flat.push(String(line[j][0]))
+        if (line[j][1] === true) active = flat.length - 1
+      }
+    }
+    if (active < 0) return out
+    for (var slot = 0; slot < 5; slot++) {
+      var index = active + slot - 2
+      if (index >= 0 && index < flat.length) out[slot] = flat[index]
+    }
+    return out
+  }
+
+  readonly property bool showTicker: {
+    if (root.vertical || !root.reading) return false
+    var words = root.tickerWords
+    return words[2] !== ""
+  }
+
   readonly property bool hasLines: {
     var source = root.lines || []
     for (var i = 0; i < source.length; i++)
@@ -56,8 +83,8 @@ BarWidget {
 
   Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
-  implicitWidth: button.implicitWidth
-  implicitHeight: button.implicitHeight
+  implicitWidth: barRow.implicitWidth + Style.space(14)
+  implicitHeight: barSize
 
   function applyView(view) {
     root.bridgeFailed = false
@@ -120,27 +147,73 @@ BarWidget {
     root.maybeQuitBridge()
   }
 
-  WidgetButton {
+  Item {
     id: button
     anchors.fill: parent
-    bar: root.bar
-    text: ""
-    hasVisualContent: true
-    active: root.reading
-    tooltipText: strings.t("tooltip")
-    onPressed: function(mouseButton) {
-      if (mouseButton === Qt.RightButton) root.openBigApp()
-      else root.togglePopup()
-    }
+  }
+
+  Row {
+    id: barRow
+    anchors.centerIn: parent
+    spacing: Style.space(6)
 
     Image {
-      anchors.centerIn: parent
+      anchors.verticalCenter: parent.verticalCenter
       width: 18
       height: 18
       source: Qt.resolvedUrl("assets/omadictate-pdf-reader.png")
       fillMode: Image.PreserveAspectFit
       smooth: true
     }
+
+    Item {
+      visible: root.showTicker
+      anchors.verticalCenter: parent.verticalCenter
+      width: root.showTicker ? Math.min(Style.space(230), tickerRow.implicitWidth) : 0
+      height: 18
+      clip: true
+
+      Row {
+        id: tickerRow
+        anchors.centerIn: parent
+        spacing: Style.space(4)
+
+        Repeater {
+          model: root.showTicker ? root.tickerWords : []
+          delegate: Text {
+            required property string modelData
+            required property int index
+            textFormat: Text.PlainText
+            text: modelData
+            visible: modelData !== ""
+            color: index === 2 ? root.highlightColor : (root.bar ? root.bar.barForeground : Commons.Color.foreground)
+            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+            font.pixelSize: Style.font.body
+            font.bold: index === 2
+          }
+        }
+      }
+    }
+  }
+
+  MouseArea {
+    anchors.fill: parent
+    hoverEnabled: true
+    acceptedButtons: Qt.LeftButton | Qt.RightButton
+    cursorShape: Qt.PointingHandCursor
+    onClicked: function(mouse) {
+      if (root.bar) root.bar.hideTooltip(root)
+      if (mouse.button === Qt.RightButton) root.openBigApp()
+      else root.togglePopup()
+    }
+    onEntered: {
+      if (!root.bar) return
+      var tip = root.hasDoc
+        ? root.bookTitle + " · " + root.subtitleText
+        : strings.t("tooltip")
+      root.bar.showTooltip(root, tip)
+    }
+    onExited: if (root.bar) root.bar.hideTooltip(root)
   }
 
   Timer {
@@ -201,7 +274,7 @@ BarWidget {
 
   PopupCard {
     id: popup
-    anchorItem: button
+    anchorItem: root
     bar: root.bar
     owner: root
     open: root.popupOpen
