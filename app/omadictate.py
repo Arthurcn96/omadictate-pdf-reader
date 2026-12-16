@@ -324,12 +324,14 @@ class OmadictateApp(Adw.Application):
         self.highlight_layer: Gtk.DrawingArea | None = None
         self.active_rects: tuple[tuple[float, float, float, float], ...] = ()
 
-        self.buffer: Gtk.TextBuffer | None = None
-        self.text_view: Gtk.TextView | None = None
+        self.lyric_slots: list[Gtk.Label] = []
+        self.text_phrases: list[dict] = []
+        self.text_token_index: list[tuple[str, int, int]] = []
         self.text_spans: list[tuple[list[str], int, int]] = []
         self.text_cursor = 0
         self.text_spans_page: int | None = None
-        self.accent_tags: dict[str, Gtk.TextTag] = {}
+        self.active_phrase_index: int | None = None
+        self.active_word_indices: set[int] = set()
 
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.read_generation = 0
@@ -625,24 +627,40 @@ class OmadictateApp(Adw.Application):
         self.pdf_scroll.set_child(self.viewer_box)
         self.stack.add_named(self.pdf_scroll, "pdf")
 
-        # Text page
-        self.text_scroll = Gtk.ScrolledWindow()
-        self.text_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-        self.text_view = Gtk.TextView()
-        self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
-        self.text_view.set_editable(False)
-        self.text_view.set_cursor_visible(False)
-        self.text_view.set_left_margin(64)
-        self.text_view.set_right_margin(64)
-        self.text_view.set_top_margin(48)
-        self.text_view.set_bottom_margin(48)
-        self.text_view.add_css_class("reading")
-        self.text_view.set_pixels_above_lines(6)
-        self.text_view.set_pixels_below_lines(8)
-        self.text_view.set_pixels_inside_wrap(6)
-        self.buffer = self.text_view.get_buffer()
-        self.text_scroll.set_child(self.text_view)
-        self.stack.add_named(self.text_scroll, "text")
+        # Text page: lyric-style focused lines (no long scrolling text)
+        self.text_page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.text_page.set_hexpand(True)
+        self.text_page.set_vexpand(True)
+        self.text_page.set_overflow(Gtk.Overflow.HIDDEN)
+        clamp = Adw.Clamp()
+        clamp.set_maximum_size(760)
+        clamp.set_tightening_threshold(640)
+        clamp.set_vexpand(True)
+        clamp.set_hexpand(True)
+        self.lyric_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+        self.lyric_box.set_valign(Gtk.Align.CENTER)
+        self.lyric_box.set_halign(Gtk.Align.FILL)
+        self.lyric_box.set_margin_top(18)
+        self.lyric_box.set_margin_bottom(18)
+        self.lyric_box.set_margin_start(36)
+        self.lyric_box.set_margin_end(36)
+        self.lyric_slots = []
+        for _offset in range(-2, 3):
+            label = Gtk.Label()
+            label.set_wrap(True)
+            label.set_justify(Gtk.Justification.CENTER)
+            label.set_xalign(0.5)
+            label.set_halign(Gtk.Align.FILL)
+            label.set_max_width_chars(46)
+            label.set_use_markup(True)
+            label.add_css_class("lyric")
+            label.add_css_class("far")
+            label.set_can_focus(False)
+            self.lyric_box.append(label)
+            self.lyric_slots.append(label)
+        clamp.set_child(self.lyric_box)
+        self.text_page.append(clamp)
+        self.stack.add_named(self.text_page, "text")
 
         # Library page
         self.library_page = self.build_library()
@@ -1091,7 +1109,7 @@ class OmadictateApp(Adw.Application):
     def on_color_changed(self, *_args) -> None:
         self.store.settings["color"] = int(self.highlight_color.get_selected())
         self.store.save()
-        self.install_text_tags()
+        self.render_lyrics()
         if self.highlight_layer:
             self.highlight_layer.queue_draw()
 
@@ -1203,9 +1221,13 @@ class OmadictateApp(Adw.Application):
         self.page_image_index = None
         self.rendering_request = None
         self.text_spans = []
+        self.text_token_index = []
+        self.text_phrases = []
+        self.text_cursor = 0
         self.text_spans_page = None
-        if self.buffer:
-            self.buffer.set_text("")
+        self.active_phrase_index = None
+        self.active_word_indices = set()
+        self.render_lyrics()
         self.viewer_placeholder = Gtk.Label(label=_t("loading"))
         self.viewer_placeholder.add_css_class("dim-label")
         self._set_viewer(self.viewer_placeholder)
@@ -1359,26 +1381,17 @@ class OmadictateApp(Adw.Application):
 
     # ---------------------------------------------------------- text view --
 
-    def install_text_tags(self) -> None:
-        if not self.buffer:
-            return
-        color = self.current_color()
-        self.accent_tags = {
-            "active": self.buffer.create_tag(
-                "active", weight=700, foreground=color
-            )
-        }
-
     def ensure_text_page(self, page_index: int) -> None:
-        if not self.buffer or not self.pdf_path:
+        if not self.pdf_path:
             return
-        if self.text_spans_page == page_index and self.text_spans:
+        if self.text_spans_page == page_index and self.text_phrases:
             self.stack.set_visible_child_name("text")
+            self.render_lyrics()
             return
         analysis = self.page_analyses.get(page_index)
         if analysis is None:
             self.request_analysis(page_index)
-            self.buffer.set_text(_t("analyzing").format(n=page_index + 1))
+            self.fill_text((), placeholder=_t("analyzing").format(n=page_index + 1))
             return
         words = analysis.speech_words(
             bool(self.skip_graphics.get_active()),
@@ -1388,67 +1401,142 @@ class OmadictateApp(Adw.Application):
         self.text_spans_page = page_index
         self.stack.set_visible_child_name("text")
 
-    def fill_text(self, words: tuple[WordBox, ...]) -> None:
-        if not self.buffer:
-            return
-        self.buffer.set_text("")
+    @staticmethod
+    def ends_sentence(text: str) -> bool:
+        stripped = text.rstrip("\"\'”’»)]}")
+        return stripped.endswith((".", "!", "?", "…"))
+
+    def fill_text(self, words: tuple[WordBox, ...], placeholder: str | None = None) -> None:
+        self.text_phrases = []
+        self.text_token_index = []
         self.text_spans = []
         self.text_cursor = 0
-        self.install_text_tags()
-        offset = 0
-        previous_key: tuple[int, int] | None = None
+        self.active_phrase_index = None
+        self.active_word_indices = set()
+        if not words:
+            if placeholder:
+                self.text_phrases = [
+                    {"words": [(placeholder, -1)], "placeholder": True}
+                ]
+                self.active_phrase_index = 0
+            self.render_lyrics()
+            return
+
+        # Group words into sentence-like lyric lines. A new paragraph (block)
+        # or sentence-ending punctuation starts a new line.
+        raw_phrases: list[list[tuple[str, list[str]]]] = []
+        current: list[tuple[str, list[str]]] = []
+        block = None
         for word in words:
-            key = (word.block, word.line)
-            if previous_key is None:
-                separator = ""
-            elif key != previous_key:
-                separator = "\n"
+            if block is not None and word.block != block and current:
+                raw_phrases.append(current)
+                current = []
+            block = word.block
+            if not word.text.strip():
+                continue
+            current.append((word.text, _tokens(word.text)))
+            if self.ends_sentence(word.text):
+                raw_phrases.append(current)
+                current = []
+        if current:
+            raw_phrases.append(current)
+
+        if not raw_phrases:
+            self.text_phrases = [{"words": [(_t("no_text"), -1)], "placeholder": True}]
+            self.active_phrase_index = 0
+            self.render_lyrics()
+            return
+
+        word_index = 0
+        for phrase_index, entries in enumerate(raw_phrases):
+            display: list[tuple[str, int]] = []
+            for word_text, tokens in entries:
+                display.append((word_text, word_index))
+                for token in tokens:
+                    self.text_token_index.append((token, phrase_index, word_index))
+                word_index += 1
+            self.text_phrases.append({"words": display, "placeholder": False})
+        self.active_phrase_index = 0
+        self.render_lyrics()
+
+    def lyric_markup(self, phrase: dict) -> str:
+        parts = []
+        color = self.current_color()
+        for word_text, word_index in phrase["words"]:
+            escaped = GLib.markup_escape_text(word_text)
+            if word_index in self.active_word_indices:
+                parts.append(
+                    f'<span foreground="{color}" weight="bold">{escaped}</span>'
+                )
             else:
-                separator = " "
-            start = offset + len(separator)
-            self.buffer.insert(self.buffer.get_end_iter(), separator + word.text, -1)
-            end = start + len(word.text)
-            self.text_spans.append((_tokens(word.text), start, end))
-            offset = end
-            previous_key = key
+                parts.append(escaped)
+        return " ".join(parts)
+
+    def render_lyrics(self) -> None:
+        if not self.lyric_slots:
+            return
+        active = self.active_phrase_index
+        for offset, label in zip(range(-2, 3), self.lyric_slots):
+            for css_class in ("current", "near", "far"):
+                label.remove_css_class(css_class)
+            if active is None or not self.text_phrases:
+                label.set_markup(" ")
+                label.add_css_class("far")
+                continue
+            index = active + offset
+            if not 0 <= index < len(self.text_phrases):
+                # Keep the empty slot so the current line stays centered.
+                label.set_markup(" ")
+                label.add_css_class("far")
+                continue
+            phrase = self.text_phrases[index]
+            if phrase.get("placeholder"):
+                text = GLib.markup_escape_text(phrase["words"][0][0])
+                if offset == 0:
+                    label.set_markup(text)
+                    label.add_css_class("near")
+                else:
+                    label.set_markup(" ")
+                    label.add_css_class("far")
+                continue
+            if offset == 0:
+                label.set_markup(self.lyric_markup(phrase))
+                label.add_css_class("current")
+            else:
+                plain = " ".join(text for text, _ in phrase["words"])
+                label.set_markup(GLib.markup_escape_text(plain))
+                label.add_css_class("near" if abs(offset) == 1 else "far")
 
     def clear_text_highlight(self) -> None:
-        if self.buffer and "active" in self.accent_tags:
-            self.buffer.remove_tag(
-                self.accent_tags["active"],
-                self.buffer.get_start_iter(),
-                self.buffer.get_end_iter(),
-            )
+        if self.active_word_indices:
+            self.active_word_indices = set()
+            self.render_lyrics()
 
     def apply_text_highlight(self, spoken: str) -> None:
-        if not self.buffer or not self.text_spans:
+        if not self.text_token_index:
             return
         tokens = _tokens(spoken)
         if not tokens:
             return
         start_index = None
-        last_start = len(self.text_spans) - len(tokens)
+        last_start = len(self.text_token_index) - len(tokens)
         for start in range(self.text_cursor, last_start + 1):
             if all(
-                self.text_spans[start + k][0] == tokens[k] for k in range(len(tokens))
+                self.text_token_index[start + k][0] == tokens[k]
+                for k in range(len(tokens))
             ):
                 start_index = start
                 break
         if start_index is None:
             return
         self.text_cursor = start_index + len(tokens)
-        begin = self.text_spans[start_index][1]
-        end = self.text_spans[start_index + len(tokens) - 1][2]
-        tag = self.accent_tags["active"]
-        self.buffer.remove_tag(tag, self.buffer.get_start_iter(), self.buffer.get_end_iter())
-        self.buffer.apply_tag(
-            tag,
-            self.buffer.get_iter_at_offset(begin),
-            self.buffer.get_iter_at_offset(end),
-        )
-        if self.text_view:
-            middle = self.buffer.get_iter_at_offset((begin + end) // 2)
-            self.text_view.scroll_to_iter(middle, 0.33, False, 0.0, 0.0)
+        phrase_index = self.text_token_index[start_index][1]
+        self.active_phrase_index = phrase_index
+        self.active_word_indices = {
+            self.text_token_index[start_index + k][2]
+            for k in range(len(tokens))
+        }
+        self.render_lyrics()
 
     # ------------------------------------------------------------- reading --
 
@@ -1984,8 +2072,23 @@ class OmadictateApp(Adw.Application):
                     font-weight: 600;
                 }}
                 .accent-button:hover {{ background-color: {foreground}; }}
-                textview.reading {{ background-color: {background}; color: {foreground}; }}
-                textview.reading > text {{ font-size: 14pt; }}
+                .lyric {{
+                    font-size: 13pt;
+                    color: {muted};
+                    min-height: 1.5em;
+                    transition: opacity 220ms ease, color 220ms ease;
+                }}
+                .lyric.near {{ opacity: 0.78; }}
+                .lyric.far {{ opacity: 0.34; }}
+                .lyric.current {{
+                    font-size: 17pt;
+                    font-weight: 700;
+                    color: {foreground};
+                    background-color: alpha({selection}, 0.6);
+                    border-radius: 14px;
+                    padding: 10px 18px;
+                    opacity: 1;
+                }}
                 .book-tile {{ padding: 8px; border-radius: 10px; background: alpha({selection}, 0.35); }}
                 .book-tile:hover {{ background: alpha({selection}, 0.75); }}
                 scale highlight {{ background-color: {accent}; }}
