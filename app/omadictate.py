@@ -106,7 +106,7 @@ STRINGS = {
         "app_name": "Omadictate",
         "open": "Open PDF",
         "settings": "Settings",
-        "play": "Read aloud",
+        "play": "Read",
         "pause": "Pause",
         "resume": "Resume",
         "stop": "Stop",
@@ -167,7 +167,7 @@ or choose a folder under Settings.",
         "app_name": "Omadictate",
         "open": "Abrir PDF",
         "settings": "Configurações",
-        "play": "Ler em voz alta",
+        "play": "Ler",
         "pause": "Pausar",
         "resume": "Continuar",
         "stop": "Parar",
@@ -357,7 +357,6 @@ class OmadictateApp(Adw.Application):
         self.window = Adw.ApplicationWindow(application=self)
         self.window.set_title(_t("app_name"))
         self.window.set_default_size(1100, 820)
-        self.window.set_size_request(640, 480)
 
         self.title_widget = Adw.WindowTitle(title=_t("app_name"), subtitle=_t("ready"))
 
@@ -375,7 +374,8 @@ class OmadictateApp(Adw.Application):
         self.open_button = Gtk.Button()
         open_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         open_box.append(Gtk.Image.new_from_icon_name("document-open-symbolic"))
-        open_box.append(Gtk.Label(label=_t("open")))
+        self.open_label = Gtk.Label(label=_t("open"))
+        open_box.append(self.open_label)
         self.open_button.set_child(open_box)
         self.open_button.set_tooltip_text(_t("open_pdf_title"))
         self.open_button.connect("clicked", self.open_file_picker)
@@ -384,7 +384,8 @@ class OmadictateApp(Adw.Application):
         self.library_button = Gtk.Button()
         library_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         library_box.append(Gtk.Image.new_from_icon_name("view-grid-symbolic"))
-        library_box.append(Gtk.Label(label=_t("library")))
+        self.library_label = Gtk.Label(label=_t("library"))
+        library_box.append(self.library_label)
         self.library_button.set_child(library_box)
         self.library_button.set_tooltip_text(_t("library"))
         self.library_button.add_css_class("flat")
@@ -400,7 +401,26 @@ class OmadictateApp(Adw.Application):
         self.split_view.set_show_sidebar(False)
         self.split_view.set_min_sidebar_width(300)
         self.split_view.set_max_sidebar_width(340)
+        self.split_view.set_collapsed(False)
         self.split_view.connect("notify::show-sidebar", self.on_sidebar_visibility)
+
+        # Below this width the settings panel overlays the reader instead of
+        # squeezing it (or blocking the window from shrinking), and header
+        # buttons drop their labels to keep the window narrow-friendly.
+        narrow_bp = Adw.Breakpoint.new(
+            Adw.BreakpointCondition.parse("max-width: 780px")
+        )
+        narrow_bp.add_setter(self.split_view, "collapsed", True)
+        narrow_bp.add_setter(self.open_label, "visible", False)
+        narrow_bp.add_setter(self.library_label, "visible", False)
+        self.window.add_breakpoint(narrow_bp)
+        wide_bp = Adw.Breakpoint.new(
+            Adw.BreakpointCondition.parse("min-width: 781px")
+        )
+        wide_bp.add_setter(self.split_view, "collapsed", False)
+        wide_bp.add_setter(self.open_label, "visible", True)
+        wide_bp.add_setter(self.library_label, "visible", True)
+        self.window.add_breakpoint(wide_bp)
 
         # Root ------------------------------------------------------------
         toolbar = Adw.ToolbarView()
@@ -567,6 +587,10 @@ class OmadictateApp(Adw.Application):
         self.stack = Gtk.Stack()
         self.stack.set_hexpand(True)
         self.stack.set_vexpand(True)
+        # Only measure the visible page, so hidden pages (StatusPage, etc.)
+        # never impose a minimum window size while reading.
+        self.stack.set_hhomogeneous(False)
+        self.stack.set_vhomogeneous(False)
 
         status = Adw.StatusPage()
         status.set_icon_name("folder-documents-symbolic")
@@ -835,18 +859,26 @@ class OmadictateApp(Adw.Application):
             self.open_from_library(path)
 
     def build_transport(self) -> Gtk.Widget:
-        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-        bar.set_halign(Gtk.Align.CENTER)
-        bar.set_margin_top(8)
-        bar.set_margin_bottom(10)
+        bar = Adw.WrapBox()
+        bar.set_child_spacing(10)
+        bar.set_line_spacing(6)
+        bar.set_align(0.5)
+        bar.set_justify_last_line(True)
+        bar.set_margin_top(6)
+        bar.set_margin_bottom(6)
+        bar.set_margin_start(8)
+        bar.set_margin_end(8)
 
         # Page navigation
+        nav_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        nav_group.set_valign(Gtk.Align.CENTER)
         self.prev_button = Gtk.Button.new_from_icon_name("go-up-symbolic")
         self.prev_button.set_tooltip_text(_t("prev"))
         self.prev_button.connect("clicked", lambda *_: self.go_to_page(self.current_page - 1))
-        bar.append(self.prev_button)
+        nav_group.append(self.prev_button)
 
         page_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        page_group.set_valign(Gtk.Align.CENTER)
         page_group.append(self.dim_label(_t("page")))
         self.page_entry = Gtk.Entry()
         self.page_entry.set_width_chars(4)
@@ -856,37 +888,41 @@ class OmadictateApp(Adw.Application):
         page_group.append(self.page_entry)
         self.page_total = self.dim_label(_t("of"))
         page_group.append(self.page_total)
-        bar.append(page_group)
+        nav_group.append(page_group)
 
         self.next_button = Gtk.Button.new_from_icon_name("go-down-symbolic")
         self.next_button.set_tooltip_text(_t("next"))
         self.next_button.connect("clicked", lambda *_: self.go_to_page(self.current_page + 1))
-        bar.append(self.next_button)
-
-        bar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        nav_group.append(self.next_button)
+        bar.append(nav_group)
 
         # Transport
+        transport_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        transport_group.set_valign(Gtk.Align.CENTER)
         self.play_button = Gtk.Button()
-        self.play_button.set_child(self.button_content("media-playback-start-symbolic", _t("play")))
+        self.play_content = self.button_content("media-playback-start-symbolic", _t("play"))
+        self.play_content.add_css_class("play-content")
+        self.play_button.set_child(self.play_content)
+        self.play_button.set_tooltip_text(_t("play"))
         self.play_button.add_css_class("accent-button")
         self.play_button.connect("clicked", self.on_play_clicked)
-        bar.append(self.play_button)
+        transport_group.append(self.play_button)
 
-        self.pause_button = Gtk.Button()
-        self.pause_button.set_child(self.button_content("media-playback-pause-symbolic", _t("pause")))
+        self.pause_button = Gtk.Button.new_from_icon_name("media-playback-pause-symbolic")
+        self.pause_button.set_tooltip_text(_t("pause"))
         self.pause_button.connect("clicked", self.on_pause_clicked)
-        bar.append(self.pause_button)
+        transport_group.append(self.pause_button)
 
         self.stop_button = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic")
         self.stop_button.set_tooltip_text(_t("stop"))
         self.stop_button.add_css_class("flat")
         self.stop_button.connect("clicked", self.stop_reading)
-        bar.append(self.stop_button)
-
-        bar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+        transport_group.append(self.stop_button)
+        bar.append(transport_group)
 
         # View toggle (PDF / Text)
         self.view_toggle = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.view_toggle.set_valign(Gtk.Align.CENTER)
         self.view_toggle.add_css_class("linked")
         self.pdf_toggle = Gtk.ToggleButton(label=_t("view_pdf"))
         self.text_toggle = Gtk.ToggleButton(label=_t("view_text"))
@@ -896,15 +932,9 @@ class OmadictateApp(Adw.Application):
         self.view_toggle.append(self.text_toggle)
         bar.append(self.view_toggle)
 
-        # Transport buttons should never keep keyboard focus, otherwise Space
-        # would re-trigger the last clicked button instead of play/pause.
-        for button in (self.prev_button, self.next_button, self.play_button,
-                       self.pause_button, self.stop_button,
-                       self.pdf_toggle, self.text_toggle):
-            button.set_can_focus(False)
-
         # Zoom (PDF mode only)
         self.zoom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        self.zoom_box.set_valign(Gtk.Align.CENTER)
         zoom_out = Gtk.Button.new_from_icon_name("zoom-out-symbolic")
         zoom_out.set_tooltip_text(_t("zoom_out"))
         zoom_out.add_css_class("flat")
@@ -919,6 +949,14 @@ class OmadictateApp(Adw.Application):
         zoom_in.connect("clicked", lambda *_: self.nudge_zoom(0.1))
         self.zoom_box.append(zoom_in)
         bar.append(self.zoom_box)
+
+        # Transport buttons should never keep keyboard focus, otherwise Space
+        # would re-trigger the last clicked button instead of play/pause.
+        for button in (self.prev_button, self.next_button, self.play_button,
+                       self.pause_button, self.stop_button,
+                       self.pdf_toggle, self.text_toggle,
+                       zoom_out, zoom_in):
+            button.set_can_focus(False)
 
         return bar
 
@@ -1452,6 +1490,7 @@ class OmadictateApp(Adw.Application):
         self.waiting_page = index
         self.active_highlights = []
         self.last_highlight_index = None
+        self.set_play_face(False)
         self.set_controls()
         self.title_widget.set_subtitle(_t("analyzing").format(n=index + 1))
         self.show_page(index)
@@ -1727,6 +1766,20 @@ class OmadictateApp(Adw.Application):
             _t("reading").format(n=page + 1, total=len(self.pages))
         )
 
+    def set_play_face(self, visible: bool) -> None:
+        """Fade the Read button's icon + label out while reading is active.
+
+        Stop (or reaching the end) restores it.
+        """
+        if not hasattr(self, "play_content"):
+            return
+        if visible:
+            self.play_content.remove_css_class("play-hidden")
+            self.play_button.set_tooltip_text(_t("play"))
+        else:
+            self.play_content.add_css_class("play-hidden")
+            self.play_button.set_tooltip_text(_t("resume"))
+
     def stop_reading(self, _button, update_status: bool = True) -> None:
         self.read_generation += 1
         self.cancel.set()
@@ -1741,6 +1794,7 @@ class OmadictateApp(Adw.Application):
         self.clear_text_highlight()
         if self.highlight_layer:
             self.highlight_layer.queue_draw()
+        self.set_play_face(True)
         self.set_controls()
         if update_status:
             self.title_widget.set_subtitle(_t("stopped"))
@@ -1757,6 +1811,7 @@ class OmadictateApp(Adw.Application):
         self.active_rects = ()
         self.last_highlight_index = None
         self.clear_text_highlight()
+        self.set_play_face(True)
         self.set_controls()
         self.title_widget.set_subtitle(_t("finished"))
 
@@ -1921,6 +1976,8 @@ class OmadictateApp(Adw.Application):
                     font-weight: 600;
                 }}
                 .accent-button:hover {{ background-color: {foreground}; }}
+                .play-content {{ transition: opacity 240ms ease; opacity: 1; }}
+                .play-content.play-hidden {{ opacity: 0; }}
                 textview.reading {{ background-color: {background}; color: {foreground}; }}
                 textview.reading > text {{ font-size: 14pt; }}
                 .book-tile {{ padding: 8px; border-radius: 10px; background: alpha({selection}, 0.35); }}
