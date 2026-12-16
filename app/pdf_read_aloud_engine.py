@@ -116,6 +116,24 @@ def _ocr_words(page: pymupdf.Page) -> list[WordBox]:
         return []
 
 
+def _extract_page_data(page: pymupdf.Page) -> PageData:
+    words = [
+        WordBox(
+            word[4],
+            tuple(map(float, word[:4])),
+            int(word[5]),
+            int(word[6]),
+            int(word[7]),
+        )
+        for word in page.get_text("words", sort=True)
+        if word[4].strip()
+    ]
+    if not words:
+        words = _ocr_words(page)
+    text = " ".join(word.text for word in words)
+    return PageData(float(page.rect.width), float(page.rect.height), tuple(words), text)
+
+
 def load_document(
     pdf_path: str | Path,
     progress: Callable[[int, int], None] | None = None,
@@ -125,22 +143,39 @@ def load_document(
         for index, page in enumerate(document):
             if progress:
                 progress(index + 1, len(document))
-            words = [
-                WordBox(
-                    word[4],
-                    tuple(map(float, word[:4])),
-                    int(word[5]),
-                    int(word[6]),
-                    int(word[7]),
-                )
-                for word in page.get_text("words", sort=True)
-                if word[4].strip()
-            ]
-            if not words:
-                words = _ocr_words(page)
-            text = " ".join(word.text for word in words)
-            pages.append(PageData(float(page.rect.width), float(page.rect.height), tuple(words), text))
+            pages.append(_extract_page_data(page))
     return pages
+
+
+def load_document_progressive(
+    pdf_path: str | Path,
+    priority_index: int,
+    on_open: Callable[[int, int], None],
+    on_page: Callable[[int, int, PageData], None],
+    cancelled: Callable[[], bool] | None = None,
+) -> None:
+    """Open a PDF and deliver its pages, loading priority_index first.
+
+    on_open(total_pages, clamped_priority) is called as soon as the document
+    opens, before any text layout extraction. on_page(index, total, data) is
+    then called for the priority page and the following pages first (the
+    direction reading advances), then the earlier pages. If cancelled()
+    returns True, extraction stops early.
+    """
+    with pymupdf.open(str(pdf_path)) as document:
+        total = len(document)
+        if total <= 0:
+            raise ValueError("The PDF has no pages.")
+        priority = max(0, min(total - 1, int(priority_index)))
+        on_open(total, priority)
+        order = (
+            list(range(priority, total))
+            + list(range(priority - 1, -1, -1))
+        )
+        for index in order:
+            if cancelled and cancelled():
+                return
+            on_page(index, total, _extract_page_data(document[index]))
 
 
 def _line_groups(words: tuple[WordBox, ...]) -> dict[tuple[int, int], list[int]]:

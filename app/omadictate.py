@@ -33,6 +33,7 @@ from pdf_read_aloud_engine import (
     _tokens,
     analyze_page,
     load_document,
+    load_document_progressive,
     render_page,
     stream_page,
 )
@@ -309,9 +310,12 @@ class OmadictateApp(Adw.Application):
 
         self.window: Adw.ApplicationWindow | None = None
         self.pdf_path: Path | None = None
-        self.pages: list[PageData] = []
+        self.pages: list[PageData | None] = []
         self.page_analyses: dict[int, PageAnalysis] = {}
         self.analysis_inflight: set[tuple[int, int]] = set()
+        self.pending_analyses: set[int] = set()
+        self.pages_loading = False
+        self.autoplay_page: int | None = None
         self.document_token = 0
         self.current_page = 0
 
@@ -1225,6 +1229,9 @@ class OmadictateApp(Adw.Application):
         self.pages = []
         self.page_analyses.clear()
         self.analysis_inflight.clear()
+        self.pending_analyses.clear()
+        self.pages_loading = True
+        self.autoplay_page = None
         self.current_page = 0
         self.page_image_index = None
         self.rendering_request = None
@@ -1242,7 +1249,10 @@ class OmadictateApp(Adw.Application):
         self.title_widget.set_title(path.name)
         self.title_widget.set_subtitle(_t("loading"))
         self.set_controls()
-        threading.Thread(target=self.load_document_worker, args=(path, token), daemon=True).start()
+        saved = self.store.page_for(str(path))
+        threading.Thread(
+            target=self.load_document_worker, args=(path, token, saved), daemon=True
+        ).start()
 
     def _set_viewer(self, widget: Gtk.Widget) -> None:
         child = self.viewer_box.get_first_child()
@@ -1252,15 +1262,27 @@ class OmadictateApp(Adw.Application):
             child = nxt
         self.viewer_box.append(widget)
 
-    def load_document_worker(self, path: Path, token: int) -> None:
+    def load_document_worker(self, path: Path, token: int, saved_page: int) -> None:
         try:
-            pages = load_document(
+            try:
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+            except OSError:
+                pass
+
+            def on_open(total: int, priority: int) -> None:
+                self.events.put(("document-opened", (token, total, priority)))
+
+            def on_page(index: int, total: int, data: PageData) -> None:
+                self.events.put(("page-loaded", (token, index, total, data)))
+
+            load_document_progressive(
                 path,
-                progress=lambda current, total: self.events.put(
-                    ("load-progress", (token, current, total))
-                ),
+                saved_page,
+                on_open,
+                on_page,
+                cancelled=lambda: token != self.document_token,
             )
-            self.events.put(("document-loaded", (token, pages, None)))
+            self.events.put(("document-loaded", (token, None, None)))
         except Exception as error:  # noqa: BLE001
             self.events.put(("document-loaded", (token, [], str(error))))
 
@@ -1657,13 +1679,19 @@ class OmadictateApp(Adw.Application):
             return
         if page_index in self.page_analyses:
             return
+        page = self.pages[page_index]
+        if page is None:
+            # Still being extracted in the background; analyse once ready.
+            self.pending_analyses.add(page_index)
+            return
+        self.pending_analyses.discard(page_index)
         request = (self.document_token, page_index)
         if request in self.analysis_inflight:
             return
         self.analysis_inflight.add(request)
         threading.Thread(
             target=self.analysis_worker,
-            args=(self.document_token, page_index, self.pdf_path, self.pages[page_index]),
+            args=(self.document_token, page_index, self.pdf_path, page),
             daemon=True,
         ).start()
 
@@ -1719,7 +1747,10 @@ class OmadictateApp(Adw.Application):
 
     def next_readable_page(self, start: int) -> int | None:
         for index in range(max(0, start), len(self.pages)):
-            if self.pages[index].text.strip():
+            page = self.pages[index]
+            # Pages not yet extracted are optimistically readable; if one turns
+            # out to be empty, _prepare_audio skips it when it arrives.
+            if page is None or page.text.strip():
                 return index
         return None
 
@@ -2072,11 +2103,54 @@ class OmadictateApp(Adw.Application):
                 self.title_widget.set_subtitle(
                     _t("loading_progress").format(a=current, b=total)
                 )
+        elif event == "document-opened":
+            token, total, priority = payload
+            if token != self.document_token:
+                return
+            # The page count is known immediately; page text is extracted in
+            # the background, starting with the saved page.
+            self.pages = [None] * total
+            self.current_page = priority
+            self.title_widget.set_subtitle(_t("opened").format(n=total))
+            self.sync_page_entry()
+            self.set_controls()
+            if self.view_mode == "text":
+                self.stack.set_visible_child_name("text")
+                self.ensure_text_page(priority)
+            else:
+                self.stack.set_visible_child_name("pdf")
+                self.request_page_render(priority, force=True)
+            if getattr(self, "autoplay", False):
+                self.autoplay_page = priority
+            if getattr(self, "focus_entry", False):
+                self.focus_entry = False
+                GLib.timeout_add(300, self._focus_entry)
+        elif event == "page-loaded":
+            token, index, _total, data = payload
+            if token != self.document_token or not 0 <= index < len(self.pages):
+                return
+            self.pages[index] = data
+            if index in self.pending_analyses:
+                self.request_analysis(index)
+            if index == self.current_page and self.view_mode == "text":
+                self.ensure_text_page(index)
+            if self.autoplay_page == index and getattr(self, "autoplay", False):
+                self.autoplay = False
+                self.autoplay_page = None
+                GLib.timeout_add(120, self._autoplay_start)
         elif event == "document-loaded":
             token, pages, error = payload
             if token != self.document_token:
                 return
+            self.pages_loading = False
             if error:
+                if self.pages and any(page is not None for page in self.pages):
+                    # Some pages were extracted before the failure; keep what
+                    # is usable and report the error in the subtitle.
+                    self.title_widget.set_subtitle(
+                        _t("toast_open_failed").format(error=error)
+                    )
+                    return
                 self.pages = []
                 self.stack.set_visible_child_name("empty")
                 self.title_widget.set_title(_t("app_name"))
@@ -2084,31 +2158,16 @@ class OmadictateApp(Adw.Application):
                 self.sync_page_entry()
                 self.set_controls()
                 return
-            self.pages = pages
-            saved = self.store.page_for(str(self.pdf_path)) if self.pdf_path else 0
-            self.current_page = max(0, min(len(pages) - 1, saved))
-            self.title_widget.set_subtitle(_t("opened").format(n=len(pages)))
-            self.sync_page_entry()
-            self.set_controls()
-            if self.view_mode == "text":
-                self.stack.set_visible_child_name("text")
-                self.ensure_text_page(self.current_page)
-            else:
-                self.stack.set_visible_child_name("pdf")
-                self.request_page_render(self.current_page, force=True)
-            if getattr(self, "autoplay", False):
-                self.autoplay = False
-                GLib.timeout_add(600, self._autoplay_start)
-            if getattr(self, "focus_entry", False):
-                self.focus_entry = False
-                GLib.timeout_add(300, self._focus_entry)
         elif event == "analysis-ready":
             document_token, page_index, analysis, error = payload
             self.analysis_inflight.discard((document_token, page_index))
             if document_token != self.document_token or not 0 <= page_index < len(self.pages):
                 return
-            if error or analysis is None:
-                analysis = PageAnalysis(self.pages[page_index], frozenset(), frozenset(), 0)
+            page_data = self.pages[page_index]
+            if error or analysis is None or page_data is None:
+                if page_data is None:
+                    return
+                analysis = PageAnalysis(page_data, frozenset(), frozenset(), 0)
             self.page_analyses[page_index] = analysis
             if self.view_mode == "text" and page_index == self.current_page:
                 self.ensure_text_page(page_index)
