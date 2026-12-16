@@ -1,0 +1,1917 @@
+#!/usr/bin/env python3
+"""Omadictate — a calm PDF reader with online neural narration.
+
+The PDF is the hero: the whole window is the page. Settings live behind the
+gear button, the transport sits in a slim bar below the page, and every file
+remembers the page you were on.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import queue
+import sys
+import threading
+import tomllib
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+gi.require_version("Gdk", "4.0")
+gi.require_version("Gst", "1.0")
+from gi.repository import Adw, Gdk, Gio, GLib, Gst, Gtk
+
+from pdf_read_aloud_engine import (
+    PageAnalysis,
+    PageData,
+    TimedHighlight,
+    WordBox,
+    _tokens,
+    analyze_page,
+    load_document,
+    render_page,
+    stream_page,
+)
+
+APP_ID = "io.github.neotech3000.omadictatepdfreader"
+
+DOMAIN = "io.github.neotech3000.omadictatepdfreader"
+CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omadictate"
+STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omadictate"
+STATE_FILE = STATE_DIR / "state.json"
+THEME_COLORS = Path.home() / ".local/state/omarchy/current/theme/colors.toml"
+
+VOICES = (
+    ("Ava — expressive, warm (US)", "en-US-AvaMultilingualNeural"),
+    ("Andrew — warm, confident (US)", "en-US-AndrewMultilingualNeural"),
+    ("Emma — clear, upbeat (US)", "en-US-EmmaMultilingualNeural"),
+    ("Brian — casual, approachable (US)", "en-US-BrianMultilingualNeural"),
+    ("Aria — polished narrator (US)", "en-US-AriaNeural"),
+    ("Jenny — friendly, clear (US)", "en-US-JennyNeural"),
+    ("Guy — lively narrator (US)", "en-US-GuyNeural"),
+    ("Christopher — steady, authoritative (US)", "en-US-ChristopherNeural"),
+    ("Sonia — natural British English (UK)", "en-GB-SoniaNeural"),
+    ("Ryan — friendly British English (UK)", "en-GB-RyanNeural"),
+    ("Francisca — natural (Brasil)", "pt-BR-FranciscaNeural"),
+    ("Antonio — natural (Brasil)", "pt-BR-AntonioNeural"),
+    ("Thalita — multilingual (Brasil)", "pt-BR-ThalitaMultilingualNeural"),
+)
+
+HIGHLIGHT_COLORS = (
+    ("Gold", "#FFD166"),
+    ("Mint", "#67E8B3"),
+    ("Sky", "#63B3FF"),
+    ("Rose", "#FF7BAC"),
+    ("Violet", "#B794F4"),
+)
+
+FALLBACK_COLORS = {
+    "background": "#101315",
+    "foreground": "#cacccc",
+    "accent": "#798186",
+    "selection": "#343d41",
+    "muted": "#70777b",
+}
+
+DEFAULT_SETTINGS = {
+    "voice": "en-US-AvaMultilingualNeural",
+    "rate": 165,
+    "highlight": 0,
+    "color": 0,
+    "skip_graphics": False,
+    "skip_line_numbers": False,
+    "view": "pdf",
+    "library_folder": "",
+}
+
+# ---------------------------------------------------------------- strings ---
+
+
+def _pick_language() -> str:
+    raw = (
+        os.environ.get("LC_ALL")
+        or os.environ.get("LC_MESSAGES")
+        or os.environ.get("LANG")
+        or "en"
+    )
+    return "pt" if raw.lower().startswith("pt") else "en"
+
+
+STRINGS = {
+    "en": {
+        "app_name": "Omadictate",
+        "open": "Open PDF",
+        "settings": "Settings",
+        "play": "Read aloud",
+        "pause": "Pause",
+        "resume": "Resume",
+        "stop": "Stop",
+        "prev": "Previous page",
+        "next": "Next page",
+        "page": "Page",
+        "of": "of",
+        "no_document": "No document",
+        "empty_title": "Open a PDF to start",
+        "empty_body": "Pick a document and Omadictate will read it aloud, \
+highlighting each word as it goes.",
+        "ready": "Ready",
+        "voice": "Voice",
+        "speed": "Speed",
+        "highlight_mode": "Highlight",
+        "word": "Word",
+        "sentence": "Sentence",
+        "color": "Color",
+        "skip": "Skip",
+        "skip_graphics": "Charts / figures",
+        "skip_line_numbers": "Line numbers",
+        "view_pdf": "PDF",
+        "view_text": "Text",
+        "zoom_out": "Zoom out",
+        "zoom_in": "Zoom in",
+        "loading": "Loading…",
+        "loading_progress": "Reading page layout {a} of {b}…",
+        "opened": "{n} pages",
+        "analyzing": "Analyzing page {n}…",
+        "connecting": "Connecting to voice…",
+        "reading": "Reading page {n} of {total}",
+        "paused": "Paused",
+        "stopped": "Stopped",
+        "finished": "Finished reading",
+        "skipped": "Page {n} skipped by your filters",
+        "voice_error": "Voice error: {error}",
+        "audio_error": "Audio playback failed: {error}",
+        "no_text": "No readable text found in this PDF.",
+        "choose_first": "Choose a PDF first.",
+        "open_pdf_title": "Choose a PDF",
+        "pdf_filter": "PDF documents",
+        "privacy": "Layout analysis stays on this device. Online voice sends the \
+page text to Microsoft Edge TTS.",
+        "toast_open_failed": "Could not open this PDF: {error}",
+        "library": "Library",
+        "library_scanning": "Looking for PDFs…",
+        "library_empty_title": "No PDFs found",
+        "library_empty_body": "Put PDFs in ~/Books, ~/Livros or ~/Documents/Books, \
+or choose a folder under Settings.",
+        "library_resume": "page {n}",
+        "library_count": "{n} documents",
+        "library_folder": "Library folder",
+        "library_folder_default": "Default folders (~/Books, ~/Livros…)",
+        "library_folder_choose": "Choose folder",
+        "library_folder_reset": "Use defaults",
+    },
+    "pt": {
+        "app_name": "Omadictate",
+        "open": "Abrir PDF",
+        "settings": "Configurações",
+        "play": "Ler em voz alta",
+        "pause": "Pausar",
+        "resume": "Continuar",
+        "stop": "Parar",
+        "prev": "Página anterior",
+        "next": "Próxima página",
+        "page": "Página",
+        "of": "de",
+        "no_document": "Nenhum documento",
+        "empty_title": "Abra um PDF para começar",
+        "empty_body": "Escolha um documento e o Omadictate lê em voz alta, \
+destacando cada palavra conforme fala.",
+        "ready": "Pronto",
+        "voice": "Voz",
+        "speed": "Velocidade",
+        "highlight_mode": "Destaque",
+        "word": "Palavra",
+        "sentence": "Frase",
+        "color": "Cor",
+        "skip": "Pular",
+        "skip_graphics": "Gráficos / figuras",
+        "skip_line_numbers": "Números de linha",
+        "view_pdf": "PDF",
+        "view_text": "Texto",
+        "zoom_out": "Diminuir zoom",
+        "zoom_in": "Aumentar zoom",
+        "loading": "Carregando…",
+        "loading_progress": "Lendo layout da página {a} de {b}…",
+        "opened": "{n} páginas",
+        "analyzing": "Analisando página {n}…",
+        "connecting": "Conectando à voz…",
+        "reading": "Lendo página {n} de {total}",
+        "paused": "Pausado",
+        "stopped": "Parado",
+        "finished": "Leitura concluída",
+        "skipped": "Página {n} pulada pelos filtros",
+        "voice_error": "Erro na voz: {error}",
+        "audio_error": "Falha no áudio: {error}",
+        "no_text": "Nenhum texto legível neste PDF.",
+        "choose_first": "Escolha um PDF primeiro.",
+        "open_pdf_title": "Escolha um PDF",
+        "pdf_filter": "Documentos PDF",
+        "privacy": "A análise de layout fica neste dispositivo. A voz online \
+envia o texto da página ao Microsoft Edge TTS.",
+        "toast_open_failed": "Não foi possível abrir o PDF: {error}",
+        "library": "Biblioteca",
+        "library_scanning": "Procurando PDFs…",
+        "library_empty_title": "Nenhum PDF encontrado",
+        "library_empty_body": "Coloque PDFs em ~/Books, ~/Livros ou ~/Documents/Books, \
+ou escolha uma pasta em Configurações.",
+        "library_resume": "página {n}",
+        "library_count": "{n} documentos",
+        "library_folder": "Pasta da biblioteca",
+        "library_folder_default": "Pastas padrão (~/Books, ~/Livros…)",
+        "library_folder_choose": "Escolher pasta",
+        "library_folder_reset": "Usar padrão",
+    },
+}
+
+LANG = _pick_language()
+
+
+def _t(key: str) -> str:
+    return STRINGS[LANG].get(key, STRINGS["en"].get(key, key))
+
+
+# ------------------------------------------------------------------ theme ---
+
+
+def theme_colors() -> dict[str, str]:
+    try:
+        with THEME_COLORS.open("rb") as theme_file:
+            values = tomllib.load(theme_file)
+        return {key: values.get(key, fallback) for key, fallback in FALLBACK_COLORS.items()}
+    except (OSError, tomllib.TOMLDecodeError):
+        return FALLBACK_COLORS.copy()
+
+
+# ------------------------------------------------------------------ state ---
+
+
+class Store:
+    """Tiny JSON store: settings + last page per absolute file path."""
+
+    def __init__(self) -> None:
+        self.data: dict = {"settings": dict(DEFAULT_SETTINGS), "documents": {}}
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if isinstance(raw, dict):
+            settings = raw.get("settings")
+            if isinstance(settings, dict):
+                for key, value in DEFAULT_SETTINGS.items():
+                    if isinstance(settings.get(key), type(value)):
+                        self.data["settings"][key] = settings[key]
+            documents = raw.get("documents")
+            if isinstance(documents, dict):
+                clean = {}
+                for path, entry in list(documents.items())[:500]:
+                    if isinstance(entry, dict) and isinstance(entry.get("page"), int):
+                        clean[str(path)] = {"page": max(0, entry["page"])}
+                self.data["documents"] = clean
+
+    def save(self) -> None:
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = STATE_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.data, indent=2), encoding="utf-8")
+            os.replace(tmp, STATE_FILE)
+        except OSError:
+            pass
+
+    @property
+    def settings(self) -> dict:
+        return self.data["settings"]
+
+    def page_for(self, path: str) -> int:
+        return int(self.data["documents"].get(path, {}).get("page", 0))
+
+    def remember_page(self, path: str, page: int) -> None:
+        entry = self.data["documents"].get(path)
+        if isinstance(entry, dict) and entry.get("page") == page:
+            return
+        self.data["documents"][path] = {"page": int(page)}
+        self.save()
+
+
+# -------------------------------------------------------------------- app ---
+
+
+class OmadictateApp(Adw.Application):
+    def __init__(self) -> None:
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.DEFAULT_FLAGS)
+        Gst.init(None)
+        self.store = Store()
+
+        self.window: Adw.ApplicationWindow | None = None
+        self.pdf_path: Path | None = None
+        self.pages: list[PageData] = []
+        self.page_analyses: dict[int, PageAnalysis] = {}
+        self.analysis_inflight: set[tuple[int, int]] = set()
+        self.document_token = 0
+        self.current_page = 0
+
+        self.view_mode = self.store.settings["view"]
+        self.zoom = 1.0
+        self.render_token = 0
+        self.rendering_request: tuple[int, int, int] | None = None
+        self.page_image_index: int | None = None
+        self.page_image_scale = (1.0, 1.0)
+        self.highlight_layer: Gtk.DrawingArea | None = None
+        self.active_rects: tuple[tuple[float, float, float, float], ...] = ()
+
+        self.buffer: Gtk.TextBuffer | None = None
+        self.text_view: Gtk.TextView | None = None
+        self.text_spans: list[tuple[list[str], int, int]] = []
+        self.text_cursor = 0
+        self.text_spans_page: int | None = None
+        self.accent_tags: dict[str, Gtk.TextTag] = {}
+
+        self.events: queue.Queue[tuple[str, object]] = queue.Queue()
+        self.read_generation = 0
+        self.cancel = threading.Event()
+        self.reading = False
+        self.paused = False
+        self.active_page: int | None = None
+        self.waiting_page: int | None = None
+        self.active_highlights: list[TimedHighlight] = []
+        self.last_highlight_index: int | None = None
+        self.player: Gst.Pipeline | None = None
+        self.audio_source: Gst.Element | None = None
+        self.css_provider = Gtk.CssProvider()
+        self.theme_stamp: int | None = None
+        self.viewport_width = 0
+        self.resize_source = 0
+
+    # ------------------------------------------------------------ activate --
+
+    def do_activate(self) -> None:
+        if self.window:
+            self.window.present()
+            return
+
+        self.window = Adw.ApplicationWindow(application=self)
+        self.window.set_title(_t("app_name"))
+        self.window.set_default_size(1100, 820)
+        self.window.set_size_request(640, 480)
+
+        self.title_widget = Adw.WindowTitle(title=_t("app_name"), subtitle=_t("ready"))
+
+        # Header bar ------------------------------------------------------
+        header = Adw.HeaderBar()
+        header.set_title_widget(self.title_widget)
+
+        self.gear_button = Gtk.ToggleButton()
+        self.gear_button.set_child(Gtk.Image.new_from_icon_name("emblem-system-symbolic"))
+        self.gear_button.set_tooltip_text(_t("settings"))
+        self.gear_button.add_css_class("flat")
+        self.gear_button.connect("toggled", self.on_gear_toggled)
+        header.pack_start(self.gear_button)
+
+        self.open_button = Gtk.Button()
+        open_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        open_box.append(Gtk.Image.new_from_icon_name("document-open-symbolic"))
+        open_box.append(Gtk.Label(label=_t("open")))
+        self.open_button.set_child(open_box)
+        self.open_button.set_tooltip_text(_t("open_pdf_title"))
+        self.open_button.connect("clicked", self.open_file_picker)
+        header.pack_end(self.open_button)
+
+        self.library_button = Gtk.Button()
+        library_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        library_box.append(Gtk.Image.new_from_icon_name("view-grid-symbolic"))
+        library_box.append(Gtk.Label(label=_t("library")))
+        self.library_button.set_child(library_box)
+        self.library_button.set_tooltip_text(_t("library"))
+        self.library_button.add_css_class("flat")
+        self.library_button.connect("clicked", self.on_library_clicked)
+        header.pack_end(self.library_button)
+
+        # Settings sidebar -------------------------------------------------
+        self.split_view = Adw.OverlaySplitView()
+        self.split_view.set_sidebar(self.build_sidebar())
+        self.split_view.set_content(self.build_main())
+        self.split_view.set_sidebar_position(Gtk.PackType.END)
+        self.split_view.set_pin_sidebar(False)
+        self.split_view.set_show_sidebar(False)
+        self.split_view.set_min_sidebar_width(300)
+        self.split_view.set_max_sidebar_width(340)
+        self.split_view.connect("notify::show-sidebar", self.on_sidebar_visibility)
+
+        # Root ------------------------------------------------------------
+        toolbar = Adw.ToolbarView()
+        toolbar.add_top_bar(header)
+        toolbar.set_content(self.split_view)
+        self.window.set_content(toolbar)
+
+        keys = Gtk.EventControllerKey()
+        keys.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        keys.connect("key-pressed", self.on_key_pressed)
+        self.window.add_controller(keys)
+
+        self.window.connect("close-request", self.on_close)
+        self.install_theme()
+        self.window.present()
+        GLib.timeout_add(50, self.process_events)
+        GLib.timeout_add(40, self.update_timed_highlight)
+        GLib.timeout_add_seconds(2, self.refresh_theme)
+        self.pdf_toggle.set_active(self.view_mode == "pdf")
+        self.text_toggle.set_active(self.view_mode == "text")
+        self.zoom_box.set_visible(self.view_mode == "pdf")
+        self.set_controls()
+
+        pending = getattr(self, "pending_path", None)
+        if pending:
+            self.set_pdf(Path(pending))
+        elif getattr(self, "start_library", False):
+            self.stack.set_visible_child_name("library")
+            self.scan_library()
+        if getattr(self, "start_settings", False):
+            GLib.timeout_add(150, self._open_settings_deferred)
+
+    def _open_settings_deferred(self) -> bool:
+        self.gear_button.set_active(True)
+        return GLib.SOURCE_REMOVE
+
+    # ------------------------------------------------------------ sidebar --
+
+    def build_sidebar(self) -> Gtk.Widget:
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
+        box.set_margin_top(18)
+        box.set_margin_bottom(18)
+        box.set_margin_start(18)
+        box.set_margin_end(18)
+
+        heading = Gtk.Label(label=_t("settings"))
+        heading.set_xalign(0)
+        heading.add_css_class("title-4")
+        box.append(heading)
+
+        def form_label(text: str) -> Gtk.Label:
+            label = Gtk.Label(label=text)
+            label.set_xalign(0)
+            label.add_css_class("dim-label")
+            return label
+
+        # Voice
+        box.append(form_label(_t("voice")))
+        voices = Gtk.StringList.new([label for label, _voice in VOICES])
+        self.voice_dropdown = Gtk.DropDown(model=voices)
+        self.voice_dropdown.set_selected(self.voice_index())
+        self.voice_dropdown.connect("notify::selected", self.on_voice_changed)
+        box.append(self.voice_dropdown)
+
+        # Speed
+        speed_header = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        speed_label = form_label(_t("speed"))
+        speed_label.set_hexpand(True)
+        speed_header.append(speed_label)
+        self.speed_value = Gtk.Label(label=f"{self.store.settings['rate']} wpm")
+        self.speed_value.add_css_class("dim-label")
+        speed_header.append(self.speed_value)
+        box.append(speed_header)
+        self.speed_scale = Gtk.Scale.new_with_range(
+            Gtk.Orientation.HORIZONTAL, 100, 250, 5
+        )
+        self.speed_scale.set_draw_value(False)
+        self.speed_scale.set_hexpand(True)
+        self.speed_scale.set_value(self.store.settings["rate"])
+        self.speed_scale.connect("value-changed", self.on_speed_changed)
+        box.append(self.speed_scale)
+
+        # Highlight mode + colour
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        col.set_hexpand(True)
+        col.append(form_label(_t("highlight_mode")))
+        self.highlight_mode = Gtk.DropDown.new_from_strings([_t("word"), _t("sentence")])
+        self.highlight_mode.set_selected(int(self.store.settings["highlight"]))
+        self.highlight_mode.connect("notify::selected", self.on_highlight_mode_changed)
+        col.append(self.highlight_mode)
+        row.append(col)
+
+        col2 = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        col2.set_hexpand(True)
+        col2.append(form_label(_t("color")))
+        self.highlight_color = Gtk.DropDown.new_from_strings(
+            [name for name, _color in HIGHLIGHT_COLORS]
+        )
+        self.highlight_color.set_selected(int(self.store.settings["color"]))
+        self.highlight_color.connect("notify::selected", self.on_color_changed)
+        col2.append(self.highlight_color)
+        row.append(col2)
+        box.append(row)
+
+        # Skip filters
+        box.append(form_label(_t("skip")))
+        self.skip_graphics = Gtk.Switch()
+        self.skip_graphics.set_active(bool(self.store.settings["skip_graphics"]))
+        self.skip_graphics.connect("notify::active", self.on_skip_changed)
+        box.append(self.switch_row(_t("skip_graphics"), self.skip_graphics))
+
+        self.skip_line_numbers = Gtk.Switch()
+        self.skip_line_numbers.set_active(bool(self.store.settings["skip_line_numbers"]))
+        self.skip_line_numbers.connect("notify::active", self.on_skip_changed)
+        box.append(self.switch_row(_t("skip_line_numbers"), self.skip_line_numbers))
+
+        # Library folder
+        box.append(form_label(_t("library_folder")))
+        self.library_folder_label = Gtk.Label()
+        self.library_folder_label.set_xalign(0)
+        self.library_folder_label.set_wrap(True)
+        self.library_folder_label.add_css_class("caption")
+        self.update_library_folder_label()
+        box.append(self.library_folder_label)
+        folder_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        choose = Gtk.Button(label=_t("library_folder_choose"))
+        choose.connect("clicked", self.choose_library_folder)
+        folder_row.append(choose)
+        reset = Gtk.Button(label=_t("library_folder_reset"))
+        reset.add_css_class("flat")
+        reset.connect("clicked", self.reset_library_folder)
+        folder_row.append(reset)
+        box.append(folder_row)
+
+        privacy = Gtk.Label(label=_t("privacy"))
+        privacy.set_xalign(0)
+        privacy.set_wrap(True)
+        privacy.add_css_class("dim-label")
+        privacy.add_css_class("caption")
+        box.append(privacy)
+
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        scroller.set_child(box)
+        return scroller
+
+    @staticmethod
+    def switch_row(text: str, switch: Gtk.Switch) -> Gtk.Box:
+        row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        label = Gtk.Label(label=text)
+        label.set_xalign(0)
+        label.set_hexpand(True)
+        row.append(label)
+        row.append(switch)
+        return row
+
+    # --------------------------------------------------------------- main --
+
+    def build_main(self) -> Gtk.Widget:
+        main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+
+        # Stack: empty state / PDF page / text page
+        self.stack = Gtk.Stack()
+        self.stack.set_hexpand(True)
+        self.stack.set_vexpand(True)
+
+        status = Adw.StatusPage()
+        status.set_icon_name("folder-documents-symbolic")
+        status.set_title(_t("empty_title"))
+        status.set_description(_t("empty_body"))
+        empty_button = Gtk.Button()
+        empty_button.set_halign(Gtk.Align.CENTER)
+        empty_button.add_css_class("pill")
+        empty_button.add_css_class("accent-button")
+        empty_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        empty_box.append(Gtk.Image.new_from_icon_name("document-open-symbolic"))
+        empty_box.append(Gtk.Label(label=_t("open")))
+        empty_button.set_child(empty_box)
+        empty_button.connect("clicked", self.open_file_picker)
+        status.set_child(empty_button)
+        self.stack.add_named(status, "empty")
+
+        # PDF page
+        self.pdf_scroll = Gtk.ScrolledWindow()
+        self.pdf_scroll.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
+        self.pdf_scroll.add_css_class("pdf-viewer")
+        self.viewer_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.viewer_box.set_halign(Gtk.Align.CENTER)
+        self.viewer_box.set_valign(Gtk.Align.START)
+        self.viewer_box.set_margin_top(18)
+        self.viewer_box.set_margin_bottom(18)
+        self.viewer_box.set_margin_start(18)
+        self.viewer_box.set_margin_end(18)
+        self.viewer_placeholder = Gtk.Label(label=_t("loading"))
+        self.viewer_placeholder.add_css_class("dim-label")
+        self.viewer_box.append(self.viewer_placeholder)
+        self.pdf_scroll.set_child(self.viewer_box)
+        self.stack.add_named(self.pdf_scroll, "pdf")
+
+        # Text page
+        self.text_scroll = Gtk.ScrolledWindow()
+        self.text_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.text_view = Gtk.TextView()
+        self.text_view.set_wrap_mode(Gtk.WrapMode.WORD_CHAR)
+        self.text_view.set_editable(False)
+        self.text_view.set_cursor_visible(False)
+        self.text_view.set_left_margin(64)
+        self.text_view.set_right_margin(64)
+        self.text_view.set_top_margin(48)
+        self.text_view.set_bottom_margin(48)
+        self.text_view.add_css_class("reading")
+        self.text_view.set_pixels_above_lines(6)
+        self.text_view.set_pixels_below_lines(8)
+        self.text_view.set_pixels_inside_wrap(6)
+        self.buffer = self.text_view.get_buffer()
+        self.text_scroll.set_child(self.text_view)
+        self.stack.add_named(self.text_scroll, "text")
+
+        # Library page
+        self.library_page = self.build_library()
+        self.stack.add_named(self.library_page, "library")
+
+        main.append(self.stack)
+        main.append(self.build_transport())
+        return main
+
+    # ------------------------------------------------------------ library --
+
+    def library_roots(self) -> list[Path]:
+        configured = self.store.settings.get("library_folder", "")
+        if configured:
+            root = Path(configured).expanduser()
+            return [root] if root.is_dir() else []
+        candidates = [
+            "~/Books",
+            "~/Livros",
+            "~/Documents/Books",
+            "~/Documents/Livros",
+            "~/Documents/Ebooks",
+            "~/Documents/EPUB",
+            "~/Calibre Library",
+        ]
+        return [Path(c).expanduser() for c in candidates if Path(c).expanduser().is_dir()]
+
+    def build_library(self) -> Gtk.Widget:
+        page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.library_status = Gtk.Label()
+        self.library_status.set_halign(Gtk.Align.CENTER)
+        self.library_status.add_css_class("dim-label")
+        self.library_status.set_margin_top(12)
+        self.library_status.set_visible(False)
+        page.append(self.library_status)
+
+        self.library_flow = Gtk.FlowBox()
+        self.library_flow.set_selection_mode(Gtk.SelectionMode.NONE)
+        self.library_flow.set_homogeneous(True)
+        self.library_flow.set_column_spacing(16)
+        self.library_flow.set_row_spacing(18)
+        self.library_flow.set_max_children_per_line(6)
+        self.library_flow.set_min_children_per_line(2)
+        self.library_flow.set_valign(Gtk.Align.START)
+        self.library_flow.set_halign(Gtk.Align.CENTER)
+        self.library_flow.set_margin_top(24)
+        self.library_flow.set_margin_bottom(24)
+        self.library_flow.set_margin_start(24)
+        self.library_flow.set_margin_end(24)
+        self.library_flow.connect("child-activated", self.on_book_activated)
+
+        self.library_scroll = Gtk.ScrolledWindow()
+        self.library_scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        self.library_scroll.set_child(self.library_flow)
+        self.library_scroll.set_vexpand(True)
+        page.append(self.library_scroll)
+
+        self.library_empty = Adw.StatusPage()
+        self.library_empty.set_icon_name("folder-documents-symbolic")
+        self.library_empty.set_title(_t("library_empty_title"))
+        self.library_empty.set_description(_t("library_empty_body"))
+        self.library_empty.set_vexpand(True)
+        self.library_empty.set_visible(False)
+        page.append(self.library_empty)
+        return page
+
+    def on_library_clicked(self, *_args) -> None:
+        if self.stack.get_visible_child_name() == "library":
+            self.show_current_view()
+            return
+        self.stack.set_visible_child_name("library")
+        self.scan_library()
+
+    def show_current_view(self) -> None:
+        if not self.pages:
+            self.stack.set_visible_child_name("empty")
+        elif self.view_mode == "text":
+            self.stack.set_visible_child_name("text")
+            self.ensure_text_page(self.current_page)
+        else:
+            self.stack.set_visible_child_name("pdf")
+
+    def scan_library(self) -> None:
+        roots = self.library_roots()
+        child = self.library_flow.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.library_flow.remove(child)
+            child = nxt
+        self.library_empty.set_visible(False)
+        self.library_scroll.set_visible(True)
+        if not roots:
+            self.library_empty.set_visible(True)
+            self.library_scroll.set_visible(False)
+            return
+        self.library_status.set_text(_t("library_scanning"))
+        self.library_status.set_visible(True)
+        generation = getattr(self, "library_generation", 0) + 1
+        self.library_generation = generation
+        threading.Thread(
+            target=self.library_worker, args=(roots, generation), daemon=True
+        ).start()
+
+    def library_worker(self, roots: list[Path], generation: int) -> None:
+        found: list[Path] = []
+        for root in roots:
+            try:
+                for path in sorted(root.rglob("*.pdf")):
+                    if path.is_file() and len(found) < 200:
+                        found.append(path)
+            except OSError:
+                continue
+        self.events.put(("library-count", (generation, len(found))))
+        cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omadictate" / "covers"
+        try:
+            cache_dir.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        for path in found:
+            cover = None
+            try:
+                stat = path.stat()
+                key = f"{abs(hash((str(path), stat.st_mtime_ns, stat.st_size)))}"
+                cover_file = cache_dir / f"{key}.png"
+                if cover_file.is_file():
+                    cover = cover_file.read_bytes()
+                else:
+                    image, _xs, _ys = render_page(path, 0, 300)
+                    cover = image
+                    cover_file.write_bytes(image)
+            except Exception:  # noqa: BLE001
+                cover = None
+            self.events.put(("library-item", (generation, str(path), cover)))
+
+    def make_book_tile(self, path: str, cover: bytes | None) -> Gtk.Widget:
+        button = Gtk.Button()
+        button.add_css_class("book-tile")
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        if cover is not None:
+            texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(cover))
+            picture = Gtk.Picture.new_for_paintable(texture)
+            picture.set_can_shrink(True)
+            picture.set_content_fit(Gtk.ContentFit.CONTAIN)
+            picture.set_size_request(150, 200)
+            box.append(picture)
+        else:
+            placeholder = Gtk.Image.new_from_icon_name("x-office-document-symbolic")
+            placeholder.set_pixel_size(64)
+            placeholder.set_size_request(150, 200)
+            box.append(placeholder)
+        title = Path(path).stem
+        label = Gtk.Label(label=title)
+        label.set_ellipsize(3)
+        label.set_max_width_chars(18)
+        label.set_justify(Gtk.Justification.CENTER)
+        label.add_css_class("caption")
+        box.append(label)
+        page = self.store.page_for(path)
+        if page:
+            sub = Gtk.Label(label=_t("library_resume").format(n=page + 1))
+            sub.add_css_class("dim-label")
+            sub.add_css_class("caption")
+            box.append(sub)
+        button.set_child(box)
+        button.set_tooltip_text(path)
+        button.connect("clicked", lambda *_: self.open_from_library(path))
+        child = Gtk.FlowBoxChild()
+        child.set_child(button)
+        child.book_path = path
+        return child
+
+    def open_from_library(self, path: str) -> None:
+        self.set_pdf(Path(path))
+
+    def update_library_folder_label(self) -> None:
+        configured = self.store.settings.get("library_folder", "")
+        if configured:
+            self.library_folder_label.set_text(configured)
+        else:
+            self.library_folder_label.set_text(_t("library_folder_default"))
+
+    def choose_library_folder(self, *_args) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_title(_t("library_folder"))
+        dialog.select_folder(self.window, None, self._folder_picked)
+
+    def _folder_picked(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            selected = dialog.select_folder_finish(result)
+        except GLib.Error:
+            return
+        folder = selected.get_path() if selected else None
+        if not folder:
+            return
+        self.store.settings["library_folder"] = folder
+        self.store.save()
+        self.update_library_folder_label()
+        if self.stack.get_visible_child_name() == "library":
+            self.scan_library()
+
+    def reset_library_folder(self, *_args) -> None:
+        self.store.settings["library_folder"] = ""
+        self.store.save()
+        self.update_library_folder_label()
+        if self.stack.get_visible_child_name() == "library":
+            self.scan_library()
+
+    def on_book_activated(self, _flowbox, child: Gtk.FlowBoxChild) -> None:
+        path = getattr(child, "book_path", None)
+        if path:
+            self.open_from_library(path)
+
+    def build_transport(self) -> Gtk.Widget:
+        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        bar.set_halign(Gtk.Align.CENTER)
+        bar.set_margin_top(8)
+        bar.set_margin_bottom(10)
+
+        # Page navigation
+        self.prev_button = Gtk.Button.new_from_icon_name("go-up-symbolic")
+        self.prev_button.set_tooltip_text(_t("prev"))
+        self.prev_button.connect("clicked", lambda *_: self.go_to_page(self.current_page - 1))
+        bar.append(self.prev_button)
+
+        page_group = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        page_group.append(self.dim_label(_t("page")))
+        self.page_entry = Gtk.Entry()
+        self.page_entry.set_width_chars(4)
+        self.page_entry.set_max_width_chars(4)
+        self.page_entry.set_alignment(0.5)
+        self.page_entry.connect("activate", self.on_page_entry)
+        page_group.append(self.page_entry)
+        self.page_total = self.dim_label(_t("of"))
+        page_group.append(self.page_total)
+        bar.append(page_group)
+
+        self.next_button = Gtk.Button.new_from_icon_name("go-down-symbolic")
+        self.next_button.set_tooltip_text(_t("next"))
+        self.next_button.connect("clicked", lambda *_: self.go_to_page(self.current_page + 1))
+        bar.append(self.next_button)
+
+        bar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+
+        # Transport
+        self.play_button = Gtk.Button()
+        self.play_button.set_child(self.button_content("media-playback-start-symbolic", _t("play")))
+        self.play_button.add_css_class("accent-button")
+        self.play_button.connect("clicked", self.start_reading)
+        bar.append(self.play_button)
+
+        self.pause_button = Gtk.Button()
+        self.pause_button.set_child(self.button_content("media-playback-pause-symbolic", _t("pause")))
+        self.pause_button.connect("clicked", self.toggle_pause)
+        bar.append(self.pause_button)
+
+        self.stop_button = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic")
+        self.stop_button.set_tooltip_text(_t("stop"))
+        self.stop_button.add_css_class("flat")
+        self.stop_button.connect("clicked", self.stop_reading)
+        bar.append(self.stop_button)
+
+        bar.append(Gtk.Separator(orientation=Gtk.Orientation.VERTICAL))
+
+        # View toggle (PDF / Text)
+        self.view_toggle = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL)
+        self.view_toggle.add_css_class("linked")
+        self.pdf_toggle = Gtk.ToggleButton(label=_t("view_pdf"))
+        self.text_toggle = Gtk.ToggleButton(label=_t("view_text"))
+        self.pdf_toggle.connect("toggled", self.on_view_toggled, "pdf")
+        self.text_toggle.connect("toggled", self.on_view_toggled, "text")
+        self.view_toggle.append(self.pdf_toggle)
+        self.view_toggle.append(self.text_toggle)
+        bar.append(self.view_toggle)
+
+        # Zoom (PDF mode only)
+        self.zoom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
+        zoom_out = Gtk.Button.new_from_icon_name("zoom-out-symbolic")
+        zoom_out.set_tooltip_text(_t("zoom_out"))
+        zoom_out.add_css_class("flat")
+        zoom_out.connect("clicked", lambda *_: self.nudge_zoom(-0.1))
+        self.zoom_box.append(zoom_out)
+        self.zoom_label = Gtk.Label(label="100%")
+        self.zoom_label.set_width_chars(5)
+        self.zoom_box.append(self.zoom_label)
+        zoom_in = Gtk.Button.new_from_icon_name("zoom-in-symbolic")
+        zoom_in.set_tooltip_text(_t("zoom_in"))
+        zoom_in.add_css_class("flat")
+        zoom_in.connect("clicked", lambda *_: self.nudge_zoom(0.1))
+        self.zoom_box.append(zoom_in)
+        bar.append(self.zoom_box)
+
+        return bar
+
+    @staticmethod
+    def dim_label(text: str) -> Gtk.Label:
+        label = Gtk.Label(label=text)
+        label.add_css_class("dim-label")
+        return label
+
+    @staticmethod
+    def button_content(icon_name: str, label: str) -> Gtk.Box:
+        box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        box.append(Gtk.Image.new_from_icon_name(icon_name))
+        box.append(Gtk.Label(label=label))
+        return box
+
+    # ------------------------------------------------------------ shortcuts --
+
+    def on_key_pressed(self, _controller, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
+        name = Gdk.keyval_name(keyval) or ""
+        ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
+        if ctrl and name.lower() == "o":
+            self.open_file_picker()
+            return True
+        if ctrl and name == "comma":
+            self.gear_button.set_active(not self.gear_button.get_active())
+            return True
+        if ctrl:
+            return False
+        if name in ("space", "Return", "KP_Enter"):
+            if self.page_entry.has_focus():
+                return False
+            if self.reading:
+                self.toggle_pause()
+            else:
+                self.start_reading()
+            return True
+        if name == "Escape":
+            if self.reading:
+                self.stop_reading(None)
+                return True
+            return False
+        if name.lower() == "t":
+            self.set_view("pdf" if self.view_mode == "text" else "text")
+            return True
+        if name in ("F11", "f"):
+            if self.window:
+                self.window.set_fullscreened(not self.window.get_fullscreened())
+            return True
+        if name in ("Page_Up", "p"):
+            self.go_to_page(self.current_page - 1)
+            return True
+        if name in ("Page_Down", "n"):
+            self.go_to_page(self.current_page + 1)
+            return True
+        if name in ("equal", "plus", "KP_Add"):
+            self.nudge_zoom(0.1)
+            return True
+        if name in ("minus", "KP_Subtract"):
+            self.nudge_zoom(-0.1)
+            return True
+        if name == "0":
+            self.zoom = 1.0
+            self.zoom_label.set_text("100%")
+            if self.pages:
+                self.request_page_render(self.current_page, force=True)
+            return True
+        return False
+
+    # ------------------------------------------------------------ handlers --
+
+    def voice_index(self) -> int:
+        current = self.store.settings["voice"]
+        for index, (_label, voice) in enumerate(VOICES):
+            if voice == current:
+                return index
+        return 0
+
+    def current_voice(self) -> str:
+        index = min(self.voice_dropdown.get_selected(), len(VOICES) - 1)
+        return VOICES[index][1]
+
+    def current_color(self) -> str:
+        index = min(self.highlight_color.get_selected(), len(HIGHLIGHT_COLORS) - 1)
+        return HIGHLIGHT_COLORS[index][1]
+
+    def on_gear_toggled(self, button: Gtk.ToggleButton) -> None:
+        self.split_view.set_show_sidebar(button.get_active())
+
+    def on_sidebar_visibility(self, *_args) -> None:
+        show = self.split_view.get_show_sidebar()
+        if self.gear_button.get_active() != show:
+            self.gear_button.set_active(show)
+
+    def on_voice_changed(self, *_args) -> None:
+        self.store.settings["voice"] = self.current_voice()
+        self.store.save()
+
+    def on_speed_changed(self, scale: Gtk.Scale) -> None:
+        rate = int(round(scale.get_value()))
+        self.speed_value.set_text(f"{rate} wpm")
+        self.store.settings["rate"] = rate
+        self.store.save()
+
+    def on_highlight_mode_changed(self, *_args) -> None:
+        self.store.settings["highlight"] = int(self.highlight_mode.get_selected())
+        self.store.save()
+
+    def on_color_changed(self, *_args) -> None:
+        self.store.settings["color"] = int(self.highlight_color.get_selected())
+        self.store.save()
+        self.install_text_tags()
+        if self.highlight_layer:
+            self.highlight_layer.queue_draw()
+
+    def on_skip_changed(self, *_args) -> None:
+        self.store.settings["skip_graphics"] = bool(self.skip_graphics.get_active())
+        self.store.settings["skip_line_numbers"] = bool(self.skip_line_numbers.get_active())
+        self.store.save()
+
+    def on_view_toggled(self, button: Gtk.ToggleButton, mode: str) -> None:
+        if not button.get_active():
+            return
+        self.set_view(mode)
+
+    def set_view(self, mode: str) -> None:
+        if mode not in ("pdf", "text"):
+            return
+        if self.view_mode == mode:
+            return
+        if self.reading:
+            self.stop_reading(None, update_status=False)
+        self.view_mode = mode
+        self.store.settings["view"] = mode
+        self.store.save()
+
+        if mode == "pdf":
+            self.text_toggle.set_active(False)
+            self.pdf_toggle.set_active(True)
+        else:
+            self.pdf_toggle.set_active(False)
+            self.text_toggle.set_active(True)
+
+        self.zoom_box.set_visible(mode == "pdf")
+        if not self.pages:
+            self.stack.set_visible_child_name("empty")
+        elif mode == "pdf":
+            self.stack.set_visible_child_name("pdf")
+            if self.page_image_index != self.current_page or self.highlight_layer is None:
+                self.request_page_render(self.current_page, force=True)
+        else:
+            self.stack.set_visible_child_name("text")
+            self.ensure_text_page(self.current_page)
+        self.set_controls()
+
+    def on_page_entry(self, entry: Gtk.Entry) -> None:
+        text = entry.get_text().strip()
+        entry.set_text("")
+        if not text.isdigit() or not self.pages:
+            self.sync_page_entry()
+            return
+        self.go_to_page(int(text) - 1)
+
+    def nudge_zoom(self, delta: float) -> None:
+        self.zoom = max(0.5, min(3.0, round(self.zoom + delta, 2)))
+        self.zoom_label.set_text(f"{round(self.zoom * 100)}%")
+        if self.pages:
+            self.request_page_render(self.current_page, force=True)
+
+    def watch_viewport(self) -> None:
+        width = self.pdf_scroll.get_width()
+        if width <= 0 or width == self.viewport_width:
+            return
+        self.viewport_width = width
+        if self.reading or not self.pages or self.view_mode != "pdf":
+            return
+        if self.resize_source:
+            GLib.source_remove(self.resize_source)
+        self.resize_source = GLib.timeout_add(140, self._resize_rerender)
+
+    def _resize_rerender(self) -> bool:
+        self.resize_source = 0
+        if self.pages and self.view_mode == "pdf" and not self.reading:
+            self.request_page_render(self.current_page, force=True)
+        return GLib.SOURCE_REMOVE
+
+    # ---------------------------------------------------------- open file --
+
+    def open_file_picker(self, *_args) -> None:
+        dialog = Gtk.FileDialog()
+        dialog.set_title(_t("open_pdf_title"))
+        file_filter = Gtk.FileFilter()
+        file_filter.set_name(_t("pdf_filter"))
+        file_filter.add_mime_type("application/pdf")
+        file_filter.add_pattern("*.pdf")
+        filters = Gio.ListStore.new(Gtk.FileFilter)
+        filters.append(file_filter)
+        dialog.set_filters(filters)
+        dialog.open(self.window, None, self._file_picked)
+
+    def _file_picked(self, dialog: Gtk.FileDialog, result: Gio.AsyncResult) -> None:
+        try:
+            selected = dialog.open_finish(result)
+        except GLib.Error:
+            return
+        path = selected.get_path() if selected else None
+        if path:
+            self.set_pdf(Path(path))
+
+    def set_pdf(self, path: Path) -> None:
+        if path.suffix.lower() != ".pdf" or not path.is_file():
+            return
+        self.stop_reading(None, update_status=False)
+        self.document_token += 1
+        token = self.document_token
+        self.pdf_path = path
+        self.pages = []
+        self.page_analyses.clear()
+        self.analysis_inflight.clear()
+        self.current_page = 0
+        self.page_image_index = None
+        self.rendering_request = None
+        self.text_spans = []
+        self.text_spans_page = None
+        if self.buffer:
+            self.buffer.set_text("")
+        self.viewer_placeholder = Gtk.Label(label=_t("loading"))
+        self.viewer_placeholder.add_css_class("dim-label")
+        self._set_viewer(self.viewer_placeholder)
+        self.title_widget.set_title(path.name)
+        self.title_widget.set_subtitle(_t("loading"))
+        self.set_controls()
+        threading.Thread(target=self.load_document_worker, args=(path, token), daemon=True).start()
+
+    def _set_viewer(self, widget: Gtk.Widget) -> None:
+        child = self.viewer_box.get_first_child()
+        while child:
+            nxt = child.get_next_sibling()
+            self.viewer_box.remove(child)
+            child = nxt
+        self.viewer_box.append(widget)
+
+    def load_document_worker(self, path: Path, token: int) -> None:
+        try:
+            pages = load_document(
+                path,
+                progress=lambda current, total: self.events.put(
+                    ("load-progress", (token, current, total))
+                ),
+            )
+            self.events.put(("document-loaded", (token, pages, None)))
+        except Exception as error:  # noqa: BLE001
+            self.events.put(("document-loaded", (token, [], str(error))))
+
+    # ------------------------------------------------------- page control --
+
+    def go_to_page(self, page_index: int) -> None:
+        if not self.pages:
+            return
+        index = max(0, min(len(self.pages) - 1, page_index))
+        if self.reading:
+            self.stop_reading(None, update_status=False)
+        if index == self.current_page and self.page_image_index == index:
+            self.show_page(index)
+            return
+        self.show_page(index)
+
+    def show_page(self, page_index: int) -> None:
+        if not 0 <= page_index < len(self.pages):
+            return
+        self.current_page = page_index
+        if self.pdf_path:
+            self.store.remember_page(str(self.pdf_path), page_index)
+        self.sync_page_entry()
+        if self.view_mode == "pdf":
+            self.stack.set_visible_child_name("pdf")
+            self.request_page_render(page_index)
+        else:
+            self.stack.set_visible_child_name("text")
+            self.ensure_text_page(page_index)
+        self.set_controls()
+
+    def sync_page_entry(self) -> None:
+        if self.pages:
+            self.page_entry.set_text(str(self.current_page + 1))
+            self.page_total.set_text(f"{_t('of')} {len(self.pages)}")
+            self.page_entry.set_sensitive(True)
+        else:
+            self.page_entry.set_text("")
+            self.page_total.set_text("")
+            self.page_entry.set_sensitive(False)
+
+    def request_page_render(self, page_index: int, force: bool = False) -> None:
+        if not self.pdf_path or not 0 <= page_index < len(self.pages):
+            return
+        self.render_token += 1
+        token = self.render_token
+        document_token = self.document_token
+        target_width = self.target_render_width()
+        if (
+            not force
+            and self.page_image_index == page_index
+            and self.page_image_scale != (1.0, 1.0)
+        ):
+            # Same page already rendered: only re-render if the width changed.
+            pass
+        self.rendering_request = (document_token, page_index, target_width)
+        if self.page_image_index != page_index:
+            self.viewer_placeholder = Gtk.Label(label=_t("loading"))
+            self.viewer_placeholder.add_css_class("dim-label")
+            self._set_viewer(self.viewer_placeholder)
+        threading.Thread(
+            target=self.render_page_worker,
+            args=(self.pdf_path, page_index, token, document_token, target_width),
+            daemon=True,
+        ).start()
+
+    def target_render_width(self) -> int:
+        viewport = max(self.pdf_scroll.get_width() - 40, 320)
+        return int(max(320, min(2600, viewport * self.zoom)))
+
+    def render_page_worker(
+        self, path: Path, page_index: int, token: int, document_token: int, target_width: int
+    ) -> None:
+        try:
+            image, x_scale, y_scale = render_page(path, page_index, target_width)
+            payload = (token, document_token, page_index, image, x_scale, y_scale, None)
+        except Exception as error:  # noqa: BLE001
+            payload = (token, document_token, page_index, b"", 1.0, 1.0, str(error))
+        self.events.put(("page-rendered", payload))
+
+    def display_page_image(
+        self, page_index: int, image: bytes, x_scale: float, y_scale: float
+    ) -> None:
+        texture = Gdk.Texture.new_from_bytes(GLib.Bytes.new(image))
+        picture = Gtk.Picture.new_for_paintable(texture)
+        picture.set_can_shrink(False)
+        width = texture.get_width()
+        height = texture.get_height()
+        picture.set_size_request(width, height)
+
+        overlay = Gtk.Overlay()
+        overlay.set_size_request(width, height)
+        overlay.set_child(picture)
+        self.highlight_layer = Gtk.DrawingArea()
+        self.highlight_layer.set_content_width(width)
+        self.highlight_layer.set_content_height(height)
+        self.highlight_layer.set_size_request(width, height)
+        self.highlight_layer.set_can_target(False)
+        self.highlight_layer.set_draw_func(self.draw_highlights)
+        overlay.add_overlay(self.highlight_layer)
+
+        frame = Gtk.Frame()
+        frame.add_css_class("pdf-page")
+        frame.set_child(overlay)
+        self._set_viewer(frame)
+        self.page_image_index = page_index
+        self.page_image_scale = (x_scale, y_scale)
+        self.active_rects = ()
+        self.last_highlight_index = None
+        self.pdf_scroll.get_vadjustment().set_value(0)
+
+    def draw_highlights(self, _area: Gtk.DrawingArea, context, _width: int, _height: int) -> None:
+        color_text = self.current_color()
+        color = Gdk.RGBA()
+        color.parse(color_text)
+        x_scale, y_scale = self.page_image_scale
+        context.set_source_rgba(color.red, color.green, color.blue, 0.43)
+        for x0, y0, x1, y1 in self.active_rects:
+            context.rectangle(
+                x0 * x_scale,
+                y0 * y_scale,
+                max(2, (x1 - x0) * x_scale),
+                max(3, (y1 - y0) * y_scale),
+            )
+        context.fill()
+
+    # ---------------------------------------------------------- text view --
+
+    def install_text_tags(self) -> None:
+        if not self.buffer:
+            return
+        color = self.current_color()
+        self.accent_tags = {
+            "active": self.buffer.create_tag(
+                "active", weight=700, foreground=color
+            )
+        }
+
+    def ensure_text_page(self, page_index: int) -> None:
+        if not self.buffer or not self.pdf_path:
+            return
+        if self.text_spans_page == page_index and self.text_spans:
+            self.stack.set_visible_child_name("text")
+            return
+        analysis = self.page_analyses.get(page_index)
+        if analysis is None:
+            self.request_analysis(page_index)
+            self.buffer.set_text(_t("analyzing").format(n=page_index + 1))
+            return
+        words = analysis.speech_words(
+            bool(self.skip_graphics.get_active()),
+            bool(self.skip_line_numbers.get_active()),
+        )
+        self.fill_text(words)
+        self.text_spans_page = page_index
+        self.stack.set_visible_child_name("text")
+
+    def fill_text(self, words: tuple[WordBox, ...]) -> None:
+        if not self.buffer:
+            return
+        self.buffer.set_text("")
+        self.text_spans = []
+        self.text_cursor = 0
+        self.install_text_tags()
+        offset = 0
+        previous_key: tuple[int, int] | None = None
+        for word in words:
+            key = (word.block, word.line)
+            if previous_key is None:
+                separator = ""
+            elif key != previous_key:
+                separator = "\n"
+            else:
+                separator = " "
+            start = offset + len(separator)
+            self.buffer.insert(self.buffer.get_end_iter(), separator + word.text, -1)
+            end = start + len(word.text)
+            self.text_spans.append((_tokens(word.text), start, end))
+            offset = end
+            previous_key = key
+
+    def clear_text_highlight(self) -> None:
+        if self.buffer and "active" in self.accent_tags:
+            self.buffer.remove_tag(
+                self.accent_tags["active"],
+                self.buffer.get_start_iter(),
+                self.buffer.get_end_iter(),
+            )
+
+    def apply_text_highlight(self, spoken: str) -> None:
+        if not self.buffer or not self.text_spans:
+            return
+        tokens = _tokens(spoken)
+        if not tokens:
+            return
+        start_index = None
+        last_start = len(self.text_spans) - len(tokens)
+        for start in range(self.text_cursor, last_start + 1):
+            if all(
+                self.text_spans[start + k][0] == tokens[k] for k in range(len(tokens))
+            ):
+                start_index = start
+                break
+        if start_index is None:
+            return
+        self.text_cursor = start_index + len(tokens)
+        begin = self.text_spans[start_index][1]
+        end = self.text_spans[start_index + len(tokens) - 1][2]
+        tag = self.accent_tags["active"]
+        self.buffer.remove_tag(tag, self.buffer.get_start_iter(), self.buffer.get_end_iter())
+        self.buffer.apply_tag(
+            tag,
+            self.buffer.get_iter_at_offset(begin),
+            self.buffer.get_iter_at_offset(end),
+        )
+        if self.text_view:
+            middle = self.buffer.get_iter_at_offset((begin + end) // 2)
+            self.text_view.scroll_to_iter(middle, 0.33, False, 0.0, 0.0)
+
+    # ------------------------------------------------------------- reading --
+
+    def request_analysis(self, page_index: int) -> None:
+        if not self.pdf_path or not 0 <= page_index < len(self.pages):
+            return
+        if page_index in self.page_analyses:
+            return
+        request = (self.document_token, page_index)
+        if request in self.analysis_inflight:
+            return
+        self.analysis_inflight.add(request)
+        threading.Thread(
+            target=self.analysis_worker,
+            args=(self.document_token, page_index, self.pdf_path, self.pages[page_index]),
+            daemon=True,
+        ).start()
+
+    def analysis_worker(
+        self, document_token: int, page_index: int, path: Path, page: PageData
+    ) -> None:
+        try:
+            try:
+                os.setpriority(os.PRIO_PROCESS, threading.get_native_id(), 10)
+            except OSError:
+                pass
+            result = analyze_page(page, path, page_index)
+            self.events.put(("analysis-ready", (document_token, page_index, result, None)))
+        except Exception as error:  # noqa: BLE001
+            self.events.put(("analysis-ready", (document_token, page_index, None, str(error))))
+
+    def start_reading(self, *_args) -> None:
+        if self.reading:
+            return
+        if not self.pages:
+            self.title_widget.set_subtitle(_t("choose_first"))
+            return
+        index = self.next_readable_page(self.current_page)
+        if index is None:
+            self.title_widget.set_subtitle(_t("no_text"))
+            return
+        self.read_generation += 1
+        self.cancel = threading.Event()
+        self.reading = True
+        self.paused = False
+        self.active_page = None
+        self.waiting_page = index
+        self.active_highlights = []
+        self.last_highlight_index = None
+        self.set_controls()
+        self.title_widget.set_subtitle(_t("analyzing").format(n=index + 1))
+        self.show_page(index)
+        self._prepare_audio(index)
+
+    def _autoplay_start(self) -> bool:
+        self.start_reading()
+        return GLib.SOURCE_REMOVE
+
+    def next_readable_page(self, start: int) -> int | None:
+        for index in range(max(0, start), len(self.pages)):
+            if self.pages[index].text.strip():
+                return index
+        return None
+
+    def _prepare_audio(self, page_index: int) -> None:
+        analysis = self.page_analyses.get(page_index)
+        if analysis is None:
+            self.request_analysis(page_index)
+            return
+        words = analysis.speech_words(
+            bool(self.skip_graphics.get_active()),
+            bool(self.skip_line_numbers.get_active()),
+        )
+        text = " ".join(word.text for word in words)
+        if not text.strip():
+            self.title_widget.set_subtitle(_t("skipped").format(n=page_index + 1))
+            self._advance_after(page_index)
+            return
+        if self.view_mode == "text":
+            self.fill_text(words)
+            self.text_spans_page = page_index
+            self.clear_text_highlight()
+            self.stack.set_visible_child_name("text")
+        voice = self.current_voice()
+        boundary = "SentenceBoundary" if self.highlight_mode.get_selected() == 1 else "WordBoundary"
+        rate_value = max(100, min(250, round(self.speed_scale.get_value())))
+        rate_percent = max(-50, min(100, round((rate_value / 165 - 1) * 100)))
+        rate = f"{rate_percent:+d}%"
+        run_id = self.read_generation
+        cancelled = self.cancel
+        try:
+            pipeline, source = self.create_stream_pipeline()
+        except RuntimeError as error:
+            self.stop_reading(None, update_status=False)
+            self.title_widget.set_subtitle(str(error))
+            return
+        self.player = pipeline
+        self.audio_source = source
+        self.active_page = page_index
+        self.waiting_page = None
+        self.active_rects = ()
+        self.last_highlight_index = None
+        self.pause_button.set_child(
+            self.button_content("media-playback-pause-symbolic", _t("pause"))
+        )
+        self.title_widget.set_subtitle(_t("connecting"))
+        bus = pipeline.get_bus()
+        bus.add_signal_watch()
+        bus.connect("message::eos", self.on_audio_eos)
+        bus.connect("message::error", self.on_audio_error)
+        if pipeline.set_state(Gst.State.PLAYING) == Gst.StateChangeReturn.FAILURE:
+            self.title_widget.set_subtitle(_t("audio_error").format(error="pipeline"))
+            self.stop_reading(None, update_status=False)
+            return
+        threading.Thread(
+            target=self.stream_worker,
+            args=(run_id, page_index, text, words, voice, rate, boundary, source, cancelled),
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def create_stream_pipeline() -> tuple[Gst.Pipeline, Gst.Element]:
+        pipeline = Gst.Pipeline.new(None)
+        source = Gst.ElementFactory.make("appsrc", None)
+        decoder = Gst.ElementFactory.make("decodebin", None)
+        convert = Gst.ElementFactory.make("audioconvert", None)
+        resample = Gst.ElementFactory.make("audioresample", None)
+        sink = Gst.ElementFactory.make("autoaudiosink", None)
+        if not all((pipeline, source, decoder, convert, resample, sink)):
+            raise RuntimeError("GStreamer audio streaming plugins are unavailable")
+        source.set_property(
+            "caps",
+            Gst.Caps.from_string("audio/mpeg,mpegversion=1,layer=3,rate=24000,channels=1"),
+        )
+        source.set_property("format", Gst.Format.TIME)
+        source.set_property("block", True)
+        source.set_property("max-bytes", 1024 * 1024)
+        for element in (source, decoder, convert, resample, sink):
+            pipeline.add(element)
+        source.link(decoder)
+        convert.link(resample)
+        resample.link(sink)
+        decoder.connect("pad-added", OmadictateApp.on_decode_pad_added, convert)
+        return pipeline, source
+
+    @staticmethod
+    def on_decode_pad_added(_decoder: Gst.Element, pad: Gst.Pad, convert: Gst.Element) -> None:
+        caps = pad.get_current_caps() or pad.query_caps(None)
+        if not caps or not caps.get_size():
+            return
+        name = caps.get_structure(0).get_name()
+        if not name.startswith("audio/"):
+            return
+        sink_pad = convert.get_static_pad("sink")
+        if not sink_pad.is_linked():
+            pad.link(sink_pad)
+
+    def stream_worker(
+        self,
+        run_id: int,
+        page_index: int,
+        text: str,
+        words: tuple[WordBox, ...],
+        voice: str,
+        rate: str,
+        boundary: str,
+        source: Gst.Element,
+        cancelled: threading.Event,
+    ) -> None:
+        byte_count = 0
+        started = False
+
+        def push_audio(data: bytes) -> None:
+            nonlocal byte_count, started
+            if cancelled.is_set():
+                raise InterruptedError
+            buffer = Gst.Buffer.new_allocate(None, len(data), None)
+            buffer.fill(0, data)
+            buffer.pts = byte_count * 8 * Gst.SECOND // 48_000
+            buffer.dts = buffer.pts
+            buffer.duration = len(data) * 8 * Gst.SECOND // 48_000
+            buffer.offset = byte_count
+            buffer.offset_end = byte_count + len(data)
+            flow = source.emit("push-buffer", buffer)
+            if flow != Gst.FlowReturn.OK:
+                if cancelled.is_set():
+                    raise InterruptedError
+                raise RuntimeError(f"Audio stream stopped ({flow.value_nick}).")
+            byte_count += len(data)
+            if not started:
+                started = True
+                self.events.put(("audio-started", (run_id, page_index)))
+
+        def add_highlight(highlight: TimedHighlight) -> None:
+            self.events.put(("timing", (run_id, page_index, highlight)))
+
+        try:
+            stream_page(
+                text, voice, rate, boundary, words, cancelled, push_audio, add_highlight
+            )
+            if not cancelled.is_set():
+                flow = source.emit("end-of-stream")
+                if flow != Gst.FlowReturn.OK:
+                    raise RuntimeError(f"Could not finish audio stream ({flow.value_nick}).")
+        except InterruptedError:
+            return
+        except Exception as error:  # noqa: BLE001
+            if not cancelled.is_set():
+                self.events.put(("stream-error", (run_id, page_index, str(error))))
+
+    def release_player(self) -> None:
+        player = self.player
+        self.player = None
+        self.audio_source = None
+        if player:
+            player.get_bus().remove_signal_watch()
+            player.set_state(Gst.State.NULL)
+
+    def on_audio_eos(self, bus: Gst.Bus, _message: Gst.Message) -> None:
+        if not self.player or bus != self.player.get_bus():
+            return
+        finished = self.active_page
+        self.release_player()
+        self.active_page = None
+        self.waiting_page = None
+        self.active_highlights = []
+        self.active_rects = ()
+        self.last_highlight_index = None
+        self.clear_text_highlight()
+        if self.highlight_layer:
+            self.highlight_layer.queue_draw()
+        if not self.reading or finished is None:
+            return
+        self._advance_after(finished)
+
+    def _advance_after(self, finished_page: int) -> None:
+        next_index = self.next_readable_page(finished_page + 1)
+        if next_index is None:
+            self.finish_reading()
+            return
+        self.current_page = next_index
+        if self.pdf_path:
+            self.store.remember_page(str(self.pdf_path), next_index)
+        self.sync_page_entry()
+        self.waiting_page = next_index
+        self.title_widget.set_subtitle(_t("analyzing").format(n=next_index + 1))
+        if self.view_mode == "pdf":
+            self.request_page_render(next_index)
+        else:
+            self.stack.set_visible_child_name("text")
+        self._prepare_audio(next_index)
+
+    def on_audio_error(self, bus: Gst.Bus, message: Gst.Message) -> None:
+        if not self.player or bus != self.player.get_bus():
+            return
+        error, _debug = message.parse_error()
+        self.title_widget.set_subtitle(_t("audio_error").format(error=error.message))
+        self.stop_reading(None, update_status=False)
+
+    def update_timed_highlight(self) -> bool:
+        if not self.reading or self.active_page is None or not self.active_highlights:
+            return GLib.SOURCE_CONTINUE
+        if not self.player:
+            return GLib.SOURCE_CONTINUE
+        ok, position = self.player.query_position(Gst.Format.TIME)
+        if not ok:
+            return GLib.SOURCE_CONTINUE
+        seconds = position / Gst.SECOND
+        active_index = None
+        for index, item in enumerate(self.active_highlights):
+            if item.start <= seconds < item.end:
+                active_index = index
+                break
+        if active_index == self.last_highlight_index:
+            return GLib.SOURCE_CONTINUE
+        self.last_highlight_index = active_index
+        if self.view_mode == "pdf":
+            if active_index is None:
+                self.active_rects = ()
+            else:
+                self.active_rects = self.active_highlights[active_index].rects
+            if self.highlight_layer:
+                self.highlight_layer.queue_draw()
+        return GLib.SOURCE_CONTINUE
+
+    def toggle_pause(self, *_args) -> None:
+        if not self.reading or not self.player:
+            return
+        if self.paused:
+            self.player.set_state(Gst.State.PLAYING)
+            self.paused = False
+            self.pause_button.set_child(
+                self.button_content("media-playback-pause-symbolic", _t("pause"))
+            )
+            page = self.active_page if self.active_page is not None else self.current_page
+            self.title_widget.set_subtitle(
+                _t("reading").format(n=page + 1, total=len(self.pages))
+            )
+        elif self.active_page is not None:
+            self.player.set_state(Gst.State.PAUSED)
+            self.paused = True
+            self.pause_button.set_child(
+                self.button_content("media-playback-play-symbolic", _t("resume"))
+            )
+            self.title_widget.set_subtitle(_t("paused"))
+
+    def stop_reading(self, _button, update_status: bool = True) -> None:
+        self.read_generation += 1
+        self.cancel.set()
+        self.release_player()
+        self.reading = False
+        self.paused = False
+        self.active_page = None
+        self.waiting_page = None
+        self.active_highlights = []
+        self.active_rects = ()
+        self.last_highlight_index = None
+        self.clear_text_highlight()
+        self.pause_button.set_child(
+            self.button_content("media-playback-pause-symbolic", _t("pause"))
+        )
+        if self.highlight_layer:
+            self.highlight_layer.queue_draw()
+        self.set_controls()
+        if update_status:
+            self.title_widget.set_subtitle(_t("stopped"))
+            if self.view_mode == "text":
+                self.ensure_text_page(self.current_page)
+
+    def finish_reading(self) -> None:
+        self.release_player()
+        self.reading = False
+        self.paused = False
+        self.active_page = None
+        self.waiting_page = None
+        self.active_highlights = []
+        self.active_rects = ()
+        self.last_highlight_index = None
+        self.pause_button.set_child(
+            self.button_content("media-playback-pause-symbolic", _t("pause"))
+        )
+        self.set_controls()
+        self.title_widget.set_subtitle(_t("finished"))
+
+    def set_controls(self) -> None:
+        if not self.window:
+            return
+        has_doc = bool(self.pages)
+        nav = has_doc and not self.reading
+        self.play_button.set_sensitive(has_doc and not self.reading)
+        self.pause_button.set_sensitive(self.reading)
+        self.stop_button.set_sensitive(self.reading)
+        self.prev_button.set_sensitive(nav and self.current_page > 0)
+        self.next_button.set_sensitive(nav and self.current_page + 1 < len(self.pages))
+        self.page_entry.set_sensitive(nav)
+        self.voice_dropdown.set_sensitive(not self.reading)
+        self.speed_scale.set_sensitive(not self.reading)
+        self.highlight_mode.set_sensitive(not self.reading)
+        self.skip_graphics.set_sensitive(not self.reading)
+        self.skip_line_numbers.set_sensitive(not self.reading)
+        self.open_button.set_sensitive(True)
+
+    # -------------------------------------------------------------- events --
+
+    def process_events(self) -> bool:
+        self.watch_viewport()
+        try:
+            while True:
+                event, payload = self.events.get_nowait()
+                self._handle_event(event, payload)
+        except queue.Empty:
+            pass
+        return GLib.SOURCE_CONTINUE
+
+    def _handle_event(self, event: str, payload: object) -> None:
+        if event == "load-progress":
+            token, current, total = payload
+            if token == self.document_token:
+                self.title_widget.set_subtitle(
+                    _t("loading_progress").format(a=current, b=total)
+                )
+        elif event == "document-loaded":
+            token, pages, error = payload
+            if token != self.document_token:
+                return
+            if error:
+                self.pages = []
+                self.stack.set_visible_child_name("empty")
+                self.title_widget.set_title(_t("app_name"))
+                self.title_widget.set_subtitle(_t("toast_open_failed").format(error=error))
+                self.sync_page_entry()
+                self.set_controls()
+                return
+            self.pages = pages
+            saved = self.store.page_for(str(self.pdf_path)) if self.pdf_path else 0
+            self.current_page = max(0, min(len(pages) - 1, saved))
+            self.title_widget.set_subtitle(_t("opened").format(n=len(pages)))
+            self.sync_page_entry()
+            self.set_controls()
+            if self.view_mode == "text":
+                self.stack.set_visible_child_name("text")
+                self.ensure_text_page(self.current_page)
+            else:
+                self.stack.set_visible_child_name("pdf")
+                self.request_page_render(self.current_page, force=True)
+            if getattr(self, "autoplay", False):
+                self.autoplay = False
+                GLib.timeout_add(600, self._autoplay_start)
+        elif event == "analysis-ready":
+            document_token, page_index, analysis, error = payload
+            self.analysis_inflight.discard((document_token, page_index))
+            if document_token != self.document_token or not 0 <= page_index < len(self.pages):
+                return
+            if error or analysis is None:
+                analysis = PageAnalysis(self.pages[page_index], frozenset(), frozenset(), 0)
+            self.page_analyses[page_index] = analysis
+            if self.view_mode == "text" and page_index == self.current_page:
+                self.ensure_text_page(page_index)
+            if self.reading and self.active_page is None and self.waiting_page == page_index:
+                self._prepare_audio(page_index)
+        elif event == "page-rendered":
+            token, document_token, index, image, x_scale, y_scale, error = payload
+            if token != self.render_token or document_token != self.document_token:
+                return
+            self.rendering_request = None
+            if error:
+                self.viewer_placeholder = Gtk.Label(label=error)
+                self._set_viewer(self.viewer_placeholder)
+            else:
+                self.display_page_image(index, image, x_scale, y_scale)
+        elif event == "audio-started":
+            run_id, page_index = payload
+            if run_id == self.read_generation and self.active_page == page_index:
+                self.title_widget.set_subtitle(
+                    _t("paused") if self.paused else _t("reading").format(
+                        n=page_index + 1, total=len(self.pages)
+                    )
+                )
+        elif event == "timing":
+            run_id, page_index, highlight = payload
+            if run_id == self.read_generation and self.active_page == page_index:
+                self.active_highlights.append(highlight)
+                if self.view_mode == "text":
+                    self.apply_text_highlight(highlight.text)
+        elif event == "stream-error":
+            run_id, _page_index, error = payload
+            if run_id == self.read_generation and self.reading:
+                self.stop_reading(None, update_status=False)
+                self.title_widget.set_subtitle(_t("voice_error").format(error=error))
+        elif event == "library-count":
+            generation, count = payload
+            if generation != getattr(self, "library_generation", 0):
+                return
+            if count == 0:
+                self.library_status.set_visible(False)
+                self.library_scroll.set_visible(False)
+                self.library_empty.set_visible(True)
+            else:
+                self.library_status.set_text(_t("library_count").format(n=count))
+                self.library_status.set_visible(True)
+        elif event == "library-item":
+            generation, path, cover = payload
+            if generation != getattr(self, "library_generation", 0):
+                return
+            self.library_flow.append(self.make_book_tile(path, cover))
+
+    # --------------------------------------------------------------- theme --
+
+    def install_theme(self) -> None:
+        display = Gdk.Display.get_default()
+        if display:
+            Gtk.StyleContext.add_provider_for_display(
+                display, self.css_provider, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION
+            )
+        self.refresh_theme()
+
+    def refresh_theme(self) -> bool:
+        try:
+            stamp = THEME_COLORS.stat().st_mtime_ns
+        except OSError:
+            stamp = 0
+        if stamp != self.theme_stamp:
+            self.theme_stamp = stamp
+            colors = theme_colors()
+            background = colors["background"]
+            foreground = colors["foreground"]
+            accent = colors["accent"]
+            selection = colors["selection"]
+            muted = colors["muted"]
+            css = f"""
+                window {{ background-color: {background}; color: {foreground}; }}
+                .dim-label {{ color: {muted}; }}
+                .pdf-viewer {{ background-color: {background}; }}
+                .pdf-page {{ background-color: white; border-radius: 4px; }}
+                .accent-button {{
+                    background-color: {accent};
+                    color: {background};
+                    font-weight: 600;
+                }}
+                .accent-button:hover {{ background-color: {foreground}; }}
+                textview.reading {{ background-color: {background}; color: {foreground}; }}
+                textview.reading > text {{ font-size: 14pt; }}
+                .book-tile {{ padding: 8px; border-radius: 10px; background: alpha({selection}, 0.35); }}
+                .book-tile:hover {{ background: alpha({selection}, 0.75); }}
+                scale highlight {{ background-color: {accent}; }}
+                scale slider {{ background-color: {accent}; }}
+                switch:checked {{ background-color: {accent}; }}
+                checkbutton check:checked {{ background-color: {accent}; }}
+                dropdown > button {{ background-color: alpha({selection}, 0.5); }}
+            """
+            self.css_provider.load_from_data(css)
+        return GLib.SOURCE_CONTINUE
+
+    def on_close(self, _window: Gtk.Window) -> bool:
+        self.stop_reading(None, update_status=False)
+        self.store.save()
+        self.window = None
+        return False
+
+
+def main() -> None:
+    Adw.init()
+    app = OmadictateApp()
+    for arg in sys.argv[1:]:
+        if arg == "--library":
+            app.start_library = True
+        elif arg == "--read":
+            app.autoplay = True
+        elif arg == "--settings":
+            app.start_settings = True
+        elif not arg.startswith("-"):
+            app.pending_path = arg
+    app.run(None)
+
+
+if __name__ == "__main__":
+    main()
