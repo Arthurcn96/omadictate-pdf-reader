@@ -35,6 +35,7 @@ from pdf_read_aloud_engine import (
     analyze_page,
     load_document,
     load_document_progressive,
+    reading_chunks,
     render_page,
     stream_page,
 )
@@ -143,6 +144,10 @@ highlighting each word as it goes.",
         "analyzing": "Analyzing page {n}…",
         "connecting": "Connecting to voice…",
         "reading": "Reading page {n} of {total}",
+        "reading_progress_tip": "Reading progress: {percent}% · click to jump",
+        "continue_reading": "Continue reading",
+        "library_resume_line": "page {n} of {total}{percent}",
+        "library_resume_progress": "page {n} of {total} · {percent}%",
         "paused": "Paused",
         "stopped": "Stopped",
         "finished": "Finished reading",
@@ -205,6 +210,10 @@ destacando cada palavra conforme fala.",
         "analyzing": "Analisando página {n}…",
         "connecting": "Conectando à voz…",
         "reading": "Lendo página {n} de {total}",
+        "reading_progress_tip": "Progresso da leitura: {percent}% · clique para ir",
+        "continue_reading": "Continuar lendo",
+        "library_resume_line": "página {n} de {total}{percent}",
+        "library_resume_progress": "página {n} de {total} · {percent}%",
         "paused": "Pausado",
         "stopped": "Parado",
         "finished": "Leitura concluída",
@@ -281,7 +290,14 @@ class Store:
                 clean = {}
                 for path, entry in list(documents.items())[:500]:
                     if isinstance(entry, dict) and isinstance(entry.get("page"), int):
-                        clean[str(path)] = {"page": max(0, entry["page"])}
+                        item = {"page": max(0, entry["page"])}
+                        if isinstance(entry.get("paragraph"), int):
+                            item["paragraph"] = max(0, entry["paragraph"])
+                        if isinstance(entry.get("last_read"), (int, float)):
+                            item["last_read"] = entry["last_read"]
+                        if isinstance(entry.get("total_pages"), int) and entry["total_pages"] > 0:
+                            item["total_pages"] = entry["total_pages"]
+                        clean[str(path)] = item
                 self.data["documents"] = clean
             last = raw.get("last_document")
             if isinstance(last, str):
@@ -303,18 +319,40 @@ class Store:
     def page_for(self, path: str) -> int:
         return int(self.data["documents"].get(path, {}).get("page", 0))
 
-    def remember_page(self, path: str, page: int) -> None:
+    def entry_for(self, path: str) -> dict:
         entry = self.data["documents"].get(path)
-        if isinstance(entry, dict) and entry.get("page") == page:
-            return
-        self.data["documents"][path] = {"page": int(page)}
+        return entry if isinstance(entry, dict) else {}
+
+    def paragraph_for(self, path: str) -> int:
+        value = self.entry_for(path).get("paragraph", 0)
+        return int(value) if isinstance(value, int) else 0
+
+    def remember_page(self, path: str, page: int, paragraph: int | None = None) -> None:
+        entry = dict(self.entry_for(path))
+        page = int(page)
+        paragraph = int(paragraph) if paragraph is not None else int(entry.get("paragraph", 0))
+        entry["page"] = page
+        entry["paragraph"] = paragraph
+        entry["last_read"] = time.time()
+        self.data["documents"][path] = entry
         self.save()
 
+    def remember_paragraph(self, path: str, page: int, paragraph: int) -> None:
+        self.remember_page(path, page, paragraph)
+
     def remember_document(self, path: str) -> None:
-        if self.data.get("last_document") == path:
-            return
+        entry = self.data.setdefault("documents", {}).setdefault(str(path), {"page": 0})
+        entry["last_read"] = time.time()
         self.data["last_document"] = str(path)
-        self.data.setdefault("documents", {}).setdefault(str(path), {"page": 0})
+        self.save()
+
+    def remember_total_pages(self, path: str, total: int) -> None:
+        if total <= 0:
+            return
+        entry = self.data.setdefault("documents", {}).setdefault(str(path), {"page": 0})
+        if entry.get("total_pages") == total:
+            return
+        entry["total_pages"] = int(total)
         self.save()
 
 
@@ -359,6 +397,11 @@ class OmadictateApp(Adw.Application):
         self.text_spans_page: int | None = None
         self.active_phrase_index: int | None = None
         self.active_word_indices: set[int] = set()
+        self.paragraph_for_word: dict[int, int] = {}
+        self.paragraph_first_word: list[int] = []
+        self.page_paragraphs: list[int] = []
+        self.current_paragraph = 0
+        self.current_word = 0
 
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.read_generation = 0
@@ -466,6 +509,7 @@ class OmadictateApp(Adw.Application):
         self.window.add_controller(keys)
 
         self.window.connect("close-request", self.on_close)
+        self.install_window_session()
         self.install_theme()
         self.window.present()
         GLib.timeout_add(50, self.process_events)
@@ -483,8 +527,32 @@ class OmadictateApp(Adw.Application):
         elif not handed_off and getattr(self, "start_library", False):
             self.stack.set_visible_child_name("library")
             self.scan_library()
+        elif not handed_off:
+            last = self.last_readable_document()
+            if last is not None:
+                self.set_pdf(last)
         if getattr(self, "start_settings", False):
             GLib.timeout_add(150, self._open_settings_deferred)
+
+    def last_readable_document(self) -> Path | None:
+        """The most recently read PDF that still exists on disk."""
+        candidates: list[str] = []
+        last = self.store.data.get("last_document")
+        if isinstance(last, str) and last:
+            candidates.append(last)
+        documents = self.store.data.get("documents", {})
+        if isinstance(documents, dict):
+            ordered = sorted(
+                documents.items(),
+                key=lambda item: item[1].get("last_read", 0) if isinstance(item[1], dict) else 0,
+                reverse=True,
+            )
+            candidates.extend(path for path, _entry in ordered)
+        for candidate in candidates:
+            path = Path(candidate)
+            if path.is_file() and path.suffix.lower() == ".pdf":
+                return path
+        return None
 
     def apply_handoff(self) -> bool:
         """Continue a reading session handed over from the bar popup."""
@@ -508,6 +576,8 @@ class OmadictateApp(Adw.Application):
         reading = raw.get("reading") is True
         self.store.remember_page(path, page)
         self.set_pdf(Path(path))
+        self.resume_paragraph = 0
+        self.resume_paragraph_pending = 0
         if reading:
             self.resume_word = word
             self.autoplay = True
@@ -758,6 +828,31 @@ class OmadictateApp(Adw.Application):
 
     def build_library(self) -> Gtk.Widget:
         page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        self.library_continue_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.library_continue_box.set_margin_top(16)
+        self.library_continue_box.set_margin_start(24)
+        self.library_continue_box.set_margin_end(24)
+        self.library_continue_box.set_visible(False)
+        self.library_resume_title = Gtk.Label()
+        self.library_resume_title.set_xalign(0)
+        self.library_resume_title.add_css_class("title-4")
+        self.library_continue_box.append(self.library_resume_title)
+        self.library_resume_sub = Gtk.Label()
+        self.library_resume_sub.set_xalign(0)
+        self.library_resume_sub.add_css_class("dim-label")
+        self.library_continue_box.append(self.library_resume_sub)
+        resume_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        resume_row.set_margin_top(4)
+        self.library_resume_progress = Gtk.ProgressBar()
+        self.library_resume_progress.set_hexpand(True)
+        resume_row.append(self.library_resume_progress)
+        self.library_resume_button = Gtk.Button(label=_t("continue_reading"))
+        self.library_resume_button.add_css_class("pill")
+        self.library_resume_button.add_css_class("accent-button")
+        self.library_resume_button.connect("clicked", self._on_resume_clicked)
+        resume_row.append(self.library_resume_button)
+        self.library_continue_box.append(resume_row)
+        page.append(self.library_continue_box)
         self.library_status = Gtk.Label()
         self.library_status.set_halign(Gtk.Align.CENTER)
         self.library_status.add_css_class("dim-label")
@@ -795,11 +890,40 @@ class OmadictateApp(Adw.Application):
         page.append(self.library_empty)
         return page
 
+    def _on_resume_clicked(self, *_args) -> None:
+        last = self.last_readable_document()
+        if last is not None:
+            self.set_pdf(last)
+
+    def update_library_resume(self) -> None:
+        path = self.last_readable_document()
+        if path is None:
+            self.library_continue_box.set_visible(False)
+            return
+        entry = self.store.entry_for(str(path))
+        page = self.store.page_for(str(path))
+        total = int(entry.get("total_pages", 0)) if isinstance(entry, dict) else 0
+        if isinstance(total, bool) or total < 0:
+            total = 0
+        self.library_resume_title.set_text(path.stem)
+        percent_text = ""
+        if total > 0:
+            percent_text = f" · {round(100 * (page + 1) / total)}%"
+        self.library_resume_sub.set_text(
+            _t("library_resume_line").format(n=page + 1, total=total or "?", percent=percent_text)
+        )
+        if total > 0:
+            self.library_resume_progress.set_fraction(min(1.0, max(0.0, (page + 1) / total)))
+        else:
+            self.library_resume_progress.set_fraction(0)
+        self.library_continue_box.set_visible(True)
+
     def on_library_clicked(self, *_args) -> None:
         if self.stack.get_visible_child_name() == "library":
             self.show_current_view()
             return
         self.stack.set_visible_child_name("library")
+        self.update_library_resume()
         self.scan_library()
 
     def show_current_view(self) -> None:
@@ -834,13 +958,29 @@ class OmadictateApp(Adw.Application):
 
     def library_worker(self, roots: list[Path], generation: int) -> None:
         found: list[Path] = []
+        seen: set[str] = set()
         for root in roots:
             try:
-                for path in sorted(root.rglob("*.pdf")):
-                    if path.is_file() and len(found) < 200:
-                        found.append(path)
+                for path in root.rglob("*.pdf"):
+                    name = str(path)
+                    if name in seen or not path.is_file():
+                        continue
+                    seen.add(name)
+                    found.append(path)
             except OSError:
                 continue
+        # Recently read first, then alphabetical; cap the gallery.
+        last = self.store.data.get("last_document", "")
+        documents = self.store.data.get("documents", {})
+
+        def sort_key(path: Path) -> tuple[int, float, str]:
+            name = str(path)
+            entry = documents.get(name, {}) if isinstance(documents, dict) else {}
+            stamp = entry.get("last_read", 0) if isinstance(entry, dict) else 0
+            return (0 if name == last else 1, -float(stamp), name.lower())
+
+        found.sort(key=sort_key)
+        found = found[:120]
         self.events.put(("library-count", (generation, len(found))))
         cache_dir = Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache")) / "omadictate" / "covers"
         try:
@@ -887,10 +1027,19 @@ class OmadictateApp(Adw.Application):
         label.add_css_class("caption")
         box.append(label)
         page = self.store.page_for(path)
-        if page:
-            sub = Gtk.Label(label=_t("library_resume").format(n=page + 1))
+        entry = self.store.entry_for(path)
+        total = int(entry.get("total_pages", 0)) if isinstance(entry, dict) else 0
+        if page or total:
+            if total > 0:
+                percent = round(100 * (page + 1) / total)
+                text = _t("library_resume_progress").format(n=page + 1, total=total, percent=percent)
+            else:
+                text = _t("library_resume").format(n=page + 1)
+            sub = Gtk.Label(label=text)
             sub.add_css_class("dim-label")
             sub.add_css_class("caption")
+            sub.set_ellipsize(3)
+            sub.set_max_width_chars(24)
             box.append(sub)
         button.set_child(box)
         button.set_tooltip_text(path)
@@ -942,6 +1091,20 @@ class OmadictateApp(Adw.Application):
             self.open_from_library(path)
 
     def build_transport(self) -> Gtk.Widget:
+        transport_outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        # Kindle-style reading progress, spanning the whole window just
+        # above the transport buttons. Clicking it seeks to that point.
+        self.reading_progress = Gtk.ProgressBar()
+        self.reading_progress.set_hexpand(True)
+        self.reading_progress.set_valign(Gtk.Align.CENTER)
+        self.reading_progress.add_css_class("reading-progress")
+        progress_click = Gtk.GestureClick()
+        progress_click.connect("released", self._on_progress_clicked)
+        self.reading_progress.add_controller(progress_click)
+        self.reading_progress.set_can_focus(False)
+        self.reading_progress.set_tooltip_text(_t("reading_progress_tip"))
+        transport_outer.append(self.reading_progress)
+
         bar = Adw.WrapBox()
         bar.set_child_spacing(10)
         bar.set_line_spacing(6)
@@ -1049,7 +1212,51 @@ class OmadictateApp(Adw.Application):
                        zoom_out, zoom_in):
             button.set_can_focus(False)
 
-        return bar
+        transport_outer.append(bar)
+        return transport_outer
+
+    def progress_fraction(self) -> float:
+        if not self.pages:
+            return 0.0
+        total = len(self.pages)
+        return min(1.0, max(0.0, (self.current_page + 1) / total))
+
+    def update_reading_progress(self) -> None:
+        if not hasattr(self, "reading_progress"):
+            return
+        self.reading_progress.set_fraction(self.progress_fraction())
+        if self.pages:
+            percent = round(100 * self.progress_fraction())
+            self.reading_progress.set_tooltip_text(
+                _t("reading_progress_tip").format(percent=percent)
+            )
+        else:
+            self.reading_progress.set_tooltip_text(_t("reading_progress_tip").format(percent=0))
+
+    def _on_progress_clicked(
+        self, gesture: Gtk.GestureClick, _n_press: int, x: float, _y: float
+    ) -> None:
+        if not self.pages:
+            return
+        width = self.reading_progress.get_width()
+        if width <= 0:
+            return
+        fraction = min(1.0, max(0.0, x / width))
+        total = len(self.pages)
+        page = int(fraction * total)
+        page = max(0, min(total - 1, page))
+        self.go_to_page(page)
+        gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def update_progress_subtitle(self, base: str) -> None:
+        if not self.pages:
+            self.title_widget.set_subtitle(base)
+            return
+        total = len(self.pages)
+        percent = round(100 * self.progress_fraction())
+        self.title_widget.set_subtitle(
+            f"{base} · {self.current_page + 1}/{total} · {percent}%"
+        )
 
     @staticmethod
     def dim_label(text: str) -> Gtk.Label:
@@ -1309,6 +1516,12 @@ class OmadictateApp(Adw.Application):
         self.title_widget.set_subtitle(_t("loading"))
         self.set_controls()
         saved = self.store.page_for(str(path))
+        self.resume_paragraph = self.store.paragraph_for(str(path))
+        self.resume_paragraph_pending = self.resume_paragraph
+        self.current_paragraph = self.resume_paragraph
+        self.current_word = 0
+        self.active_start_word = 0
+        self.update_reading_progress()
         threading.Thread(
             target=self.load_document_worker, args=(path, token, saved), daemon=True
         ).start()
@@ -1361,10 +1574,17 @@ class OmadictateApp(Adw.Application):
     def show_page(self, page_index: int) -> None:
         if not 0 <= page_index < len(self.pages):
             return
+        changed_page = page_index != self.current_page
         self.current_page = page_index
+        if changed_page and not getattr(self, "_preserve_resume", False):
+            self.current_paragraph = 0
+            self.resume_paragraph_pending = 0
+            self.resume_paragraph = 0
+        self._preserve_resume = False
         if self.pdf_path:
-            self.store.remember_page(str(self.pdf_path), page_index)
+            self.store.remember_page(str(self.pdf_path), page_index, self.current_paragraph)
         self.sync_page_entry()
+        self.update_reading_progress()
         if self.view_mode == "pdf":
             self.stack.set_visible_child_name("pdf")
             self.request_page_render(page_index)
@@ -1542,6 +1762,21 @@ class OmadictateApp(Adw.Application):
 
     # ---------------------------------------------------------- text view --
 
+    def prepare_page_text(self, page_index: int, analysis=None) -> None:
+        """Build the sentence/paragraph map for a page without showing it."""
+        if analysis is None:
+            analysis = self.page_analyses.get(page_index)
+        if analysis is None:
+            return
+        words = analysis.speech_words(
+            bool(self.skip_graphics.get_active()),
+            bool(self.skip_line_numbers.get_active()),
+        )
+        self.fill_text(words)
+        self.text_spans_page = page_index
+        if self.view_mode == "text":
+            self.position_text_at_word(0)
+
     def ensure_text_page(self, page_index: int) -> None:
         if not self.pdf_path:
             return
@@ -1560,6 +1795,10 @@ class OmadictateApp(Adw.Application):
         )
         self.fill_text(words)
         self.text_spans_page = page_index
+        pending_paragraph = int(getattr(self, "resume_paragraph_pending", 0) or 0)
+        if pending_paragraph and page_index == self.current_page:
+            self.position_text_at_word(self.paragraph_start_word(pending_paragraph))
+            self.current_paragraph = pending_paragraph
         self.stack.set_visible_child_name("text")
 
     @staticmethod
@@ -1574,6 +1813,9 @@ class OmadictateApp(Adw.Application):
         self.text_cursor = 0
         self.active_phrase_index = None
         self.active_word_indices = set()
+        self.paragraph_for_word = {}
+        self.paragraph_first_word = []
+        self.page_paragraphs = []
         if not words:
             if placeholder:
                 self.text_phrases = [
@@ -1585,37 +1827,37 @@ class OmadictateApp(Adw.Application):
 
         # Group words into sentence-like lyric lines. A new paragraph (block)
         # or sentence-ending punctuation starts a new line.
-        raw_phrases: list[list[tuple[str, list[str]]]] = []
-        current: list[tuple[str, list[str]]] = []
+        word_chunk, self.paragraph_first_word = reading_chunks(words)
+        raw_phrases: list[list[tuple[str, list[str], int]]] = []
+        current: list[tuple[str, list[str], int]] = []
         block = None
+        word_cursor = -1
         for word in words:
+            if not word.text.strip():
+                continue
+            word_cursor += 1
             if block is not None and word.block != block and current:
                 raw_phrases.append(current)
                 current = []
             block = word.block
-            if not word.text.strip():
-                continue
-            current.append((word.text, _tokens(word.text)))
+            current.append((word.text, _tokens(word.text), word_chunk[word_cursor]))
             if self.ends_sentence(word.text):
                 raw_phrases.append(current)
                 current = []
         if current:
             raw_phrases.append(current)
 
-        if not raw_phrases:
-            self.text_phrases = [{"words": [(_t("no_text"), -1)], "placeholder": True}]
-            self.active_phrase_index = 0
-            self.render_lyrics()
-            return
-
         word_index = 0
         for phrase_index, entries in enumerate(raw_phrases):
             display: list[tuple[str, int]] = []
-            for word_text, tokens in entries:
+            phrase_paragraph = entries[0][2] if entries else 0
+            for word_text, tokens, p_idx in entries:
                 display.append((word_text, word_index))
                 for token in tokens:
                     self.text_token_index.append((token, phrase_index, word_index))
+                self.paragraph_for_word[word_index] = p_idx
                 word_index += 1
+            self.page_paragraphs.append(phrase_paragraph)
             self.text_phrases.append({"words": display, "placeholder": False})
         self.active_phrase_index = 0
         self.render_lyrics()
@@ -1637,6 +1879,28 @@ class OmadictateApp(Adw.Application):
         self.active_word_indices = {self.text_token_index[pos][2]}
         if render:
             self.render_lyrics()
+
+    def paragraph_start_word(self, paragraph: int) -> int:
+        if not self.paragraph_first_word:
+            return 0
+        index = max(0, min(paragraph, len(self.paragraph_first_word) - 1))
+        return self.paragraph_first_word[index]
+
+    def save_reading_position(self) -> None:
+        if not self.pdf_path:
+            return
+        self.store.remember_paragraph(
+            str(self.pdf_path), self.current_page, self.current_paragraph
+        )
+
+    def remember_current_position(self, paragraph: int | None = None, word: int | None = None) -> None:
+        if paragraph is not None:
+            self.current_paragraph = max(0, int(paragraph))
+        if word is not None:
+            self.current_word = max(0, int(word))
+        self.store.remember_page(
+            str(self.pdf_path), self.current_page, self.current_paragraph
+        )
 
     def lyric_markup(self, phrase: dict) -> str:
         parts = []
@@ -1769,6 +2033,9 @@ class OmadictateApp(Adw.Application):
             return
         if page_index in self.page_analyses:
             return
+        if self.pages[page_index] is None:
+            self.pending_analyses.add(page_index)
+            return
         page = self.pages[page_index]
         if page is None:
             # Still being extracted in the background; analyse once ready.
@@ -1824,7 +2091,8 @@ class OmadictateApp(Adw.Application):
         self.render_lyrics()
         self.set_play_face(False)
         self.set_controls()
-        self.title_widget.set_subtitle(_t("analyzing").format(n=index + 1))
+        self.update_progress_subtitle(_t("analyzing").format(n=index + 1))
+        self._preserve_resume = True
         self.show_page(index)
         self._prepare_audio(index)
 
@@ -1854,10 +2122,19 @@ class OmadictateApp(Adw.Application):
             bool(self.skip_graphics.get_active()),
             bool(self.skip_line_numbers.get_active()),
         )
+        self.fill_text(full_words)
+        self.text_spans_page = page_index
         start_word = 0
         if self.resume_word is not None and full_words:
             start_word = max(0, min(len(full_words) - 1, int(self.resume_word)))
+        elif getattr(self, "resume_paragraph_pending", 0) and page_index == self.current_page:
+            # Starting a fresh reading session (not a handoff): begin at the
+            # paragraph where the last session stopped, so the listener gets
+            # the context back.
+            start_word = self.paragraph_start_word(int(self.resume_paragraph_pending))
         self.resume_word = None
+        self.resume_paragraph_pending = 0
+        self.resume_paragraph = 0
         self.active_start_word = start_word
         words = full_words[start_word:]
         text = " ".join(word.text for word in words)
@@ -1865,12 +2142,10 @@ class OmadictateApp(Adw.Application):
             self.title_widget.set_subtitle(_t("skipped").format(n=page_index + 1))
             self._advance_after(page_index)
             return
+        self.clear_text_highlight()
+        if start_word > 0:
+            self.position_text_at_word(start_word)
         if self.view_mode == "text":
-            self.fill_text(full_words)
-            self.text_spans_page = page_index
-            self.clear_text_highlight()
-            if start_word > 0:
-                self.position_text_at_word(start_word)
             self.stack.set_visible_child_name("text")
         voice = self.current_voice()
         boundary = "SentenceBoundary" if self.highlight_mode.get_selected() == 1 else "WordBoundary"
@@ -2025,15 +2300,31 @@ class OmadictateApp(Adw.Application):
             return
         self._advance_after(finished)
 
+    def prefetch_next_page(self, current_index: int) -> None:
+        next_index = current_index + 1
+        if not self.pages or next_index >= len(self.pages):
+            return
+        if self.pages[next_index] is None:
+            # Progressive loader is already working forward through the book.
+            return
+        if next_index not in self.page_analyses:
+            self.request_analysis(next_index)
+
     def _advance_after(self, finished_page: int) -> None:
         next_index = self.next_readable_page(finished_page + 1)
         if next_index is None:
             self.finish_reading()
             return
         self.current_page = next_index
+        self.current_paragraph = 0
+        self.current_word = 0
+        self.resume_paragraph = 0
+        self.resume_paragraph_pending = 0
+        self.text_spans_page = None
         if self.pdf_path:
-            self.store.remember_page(str(self.pdf_path), next_index)
+            self.store.remember_page(str(self.pdf_path), next_index, 0)
         self.sync_page_entry()
+        self.update_reading_progress()
         self.waiting_page = next_index
         self.resume_word = None
         self.active_start_word = 0
@@ -2071,6 +2362,18 @@ class OmadictateApp(Adw.Application):
         if active_index is None:
             return GLib.SOURCE_CONTINUE
         highlight = self.active_highlights[active_index]
+        word_index = self.highlight_word_index(highlight)
+        if word_index is not None:
+            self.current_word = word_index
+            tokens = _tokens(highlight.text)
+            if tokens:
+                match = self.find_token_start(tokens)
+                if match is not None:
+                    self.text_cursor = match + len(tokens)
+            paragraph = self.paragraph_for_word.get(word_index)
+            if paragraph is not None and paragraph != self.current_paragraph:
+                self.current_paragraph = paragraph
+                self.save_reading_position()
         if self.view_mode == "pdf":
             self.active_rects = highlight.rects
             if self.highlight_layer:
@@ -2079,6 +2382,33 @@ class OmadictateApp(Adw.Application):
         else:
             self.apply_text_highlight(highlight.text)
         return GLib.SOURCE_CONTINUE
+
+    def find_token_start(self, tokens: list[str]) -> int | None:
+        if not self.text_token_index or not tokens:
+            return None
+        last_start = len(self.text_token_index) - len(tokens)
+        for start in range(0, last_start + 1):
+            if all(
+                self.text_token_index[start + k][0] == tokens[k]
+                for k in range(len(tokens))
+            ):
+                return start
+        return None
+
+    def highlight_word_index(self, highlight: TimedHighlight) -> int | None:
+        if not self.text_token_index:
+            return None
+        tokens = _tokens(highlight.text)
+        if not tokens:
+            return None
+        last_start = len(self.text_token_index) - len(tokens)
+        for start in range(0, last_start + 1):
+            if all(
+                self.text_token_index[start + k][0] == tokens[k]
+                for k in range(len(tokens))
+            ):
+                return self.text_token_index[start][2]
+        return None
 
     def on_play_clicked(self, *_args) -> None:
         if self.reading:
@@ -2105,7 +2435,8 @@ class OmadictateApp(Adw.Application):
         self.player.set_state(Gst.State.PAUSED)
         self.paused = True
         self.set_controls()
-        self.title_widget.set_subtitle(_t("paused"))
+        self.save_reading_position()
+        self.update_progress_subtitle(_t("paused"))
 
     def resume_reading(self) -> None:
         if not self.reading or not self.player or not self.paused:
@@ -2114,7 +2445,7 @@ class OmadictateApp(Adw.Application):
         self.paused = False
         self.set_controls()
         page = self.active_page if self.active_page is not None else self.current_page
-        self.title_widget.set_subtitle(
+        self.update_progress_subtitle(
             _t("reading").format(n=page + 1, total=len(self.pages))
         )
 
@@ -2147,12 +2478,13 @@ class OmadictateApp(Adw.Application):
         self.resume_word = None
         self.active_start_word = 0
         self.clear_text_highlight()
+        self.save_reading_position()
         if self.highlight_layer:
             self.highlight_layer.queue_draw()
         self.set_play_face(True)
         self.set_controls()
         if update_status:
-            self.title_widget.set_subtitle(_t("stopped"))
+            self.update_progress_subtitle(_t("stopped"))
             if self.view_mode == "text":
                 self.ensure_text_page(self.current_page)
 
@@ -2168,9 +2500,10 @@ class OmadictateApp(Adw.Application):
         self.last_highlight_index = None
         self.active_start_word = 0
         self.clear_text_highlight()
+        self.save_reading_position()
         self.set_play_face(True)
         self.set_controls()
-        self.title_widget.set_subtitle(_t("finished"))
+        self.update_progress_subtitle(_t("finished"))
 
     def set_controls(self) -> None:
         if not self.window:
@@ -2219,8 +2552,11 @@ class OmadictateApp(Adw.Application):
             # the background, starting with the saved page.
             self.pages = [None] * total
             self.current_page = priority
-            self.title_widget.set_subtitle(_t("opened").format(n=total))
+            if self.pdf_path:
+                self.store.remember_total_pages(str(self.pdf_path), total)
+            self.update_progress_subtitle(_t("opened").format(n=total))
             self.sync_page_entry()
+            self.update_reading_progress()
             self.set_controls()
             if self.view_mode == "text":
                 self.stack.set_visible_child_name("text")
@@ -2228,6 +2564,7 @@ class OmadictateApp(Adw.Application):
             else:
                 self.stack.set_visible_child_name("pdf")
                 self.request_page_render(priority, force=True)
+                self.request_analysis(priority)
             if getattr(self, "autoplay", False):
                 self.autoplay_page = priority
             if getattr(self, "focus_entry", False):
@@ -2242,6 +2579,8 @@ class OmadictateApp(Adw.Application):
                 self.request_analysis(index)
             if index == self.current_page and self.view_mode == "text":
                 self.ensure_text_page(index)
+            elif index == self.current_page and index not in self.page_analyses:
+                self.request_analysis(index)
             if self.autoplay_page == index and getattr(self, "autoplay", False):
                 self.autoplay = False
                 self.autoplay_page = None
@@ -2277,10 +2616,18 @@ class OmadictateApp(Adw.Application):
                     return
                 analysis = PageAnalysis(page_data, frozenset(), frozenset(), 0)
             self.page_analyses[page_index] = analysis
+            if page_index == self.current_page and self.text_spans_page != page_index and not self.reading:
+                self.prepare_page_text(page_index, analysis)
             if self.view_mode == "text" and page_index == self.current_page:
                 self.ensure_text_page(page_index)
             if self.reading and self.active_page is None and self.waiting_page == page_index:
                 self._prepare_audio(page_index)
+            if (
+                self.reading
+                and page_index == self.current_page
+                and self.active_page == page_index
+            ):
+                self.prefetch_next_page(page_index)
         elif event == "page-rendered":
             token, document_token, index, image, x_scale, y_scale, error = payload
             if token != self.render_token or document_token != self.document_token:
@@ -2294,11 +2641,13 @@ class OmadictateApp(Adw.Application):
         elif event == "audio-started":
             run_id, page_index = payload
             if run_id == self.read_generation and self.active_page == page_index:
-                self.title_widget.set_subtitle(
-                    _t("paused") if self.paused else _t("reading").format(
-                        n=page_index + 1, total=len(self.pages)
+                if self.paused:
+                    self.title_widget.set_subtitle(_t("paused"))
+                else:
+                    self.update_progress_subtitle(
+                        _t("reading").format(n=page_index + 1, total=len(self.pages))
                     )
-                )
+                self.prefetch_next_page(page_index)
         elif event == "timing":
             run_id, page_index, highlight = payload
             if run_id == self.read_generation and self.active_page == page_index:
@@ -2381,6 +2730,23 @@ class OmadictateApp(Adw.Application):
                 }}
                 .book-tile {{ padding: 8px; border-radius: 10px; background: alpha({selection}, 0.35); }}
                 .book-tile:hover {{ background: alpha({selection}, 0.75); }}
+                progressbar.reading-progress {{
+                    min-height: 6px;
+                    margin: 0;
+                    padding: 0;
+                    border-radius: 0;
+                    background-color: alpha({muted}, 0.25);
+                }}
+                progressbar.reading-progress trough {{
+                    min-height: 6px;
+                    border-radius: 0;
+                    background-color: alpha({muted}, 0.25);
+                }}
+                progressbar.reading-progress progress {{
+                    min-height: 6px;
+                    border-radius: 0;
+                    background-color: {accent};
+                }}
                 scale highlight {{ background-color: {accent}; }}
                 scale slider {{ background-color: {accent}; }}
                 switch:checked {{ background-color: {accent}; }}
@@ -2395,6 +2761,18 @@ class OmadictateApp(Adw.Application):
         self.store.save()
         self.window = None
         return False
+
+    def install_window_session(self) -> None:
+        # Pause when the window is minimized or hidden; the text-mode reader
+        # resumes from the same paragraph. Nothing happens when the app is
+        # covered by another window unless the user hides it.
+        if not self.window:
+            return
+        self.window.connect("notify::minimized", self._on_minimized_changed)
+
+    def _on_minimized_changed(self, window, _pspec) -> None:
+        if window.get_minimized() and self.reading:
+            self.pause_reading()
 
 
 def main() -> None:

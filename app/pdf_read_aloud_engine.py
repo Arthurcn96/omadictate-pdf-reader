@@ -346,6 +346,43 @@ def _raw_tokens(text: str) -> list[str]:
     return [token for token in re.findall(r"[^\s]+", text, re.UNICODE)]
 
 
+def reading_chunks(
+    words: tuple[WordBox, ...], max_words: int = 60
+) -> tuple[list[int], list[int]]:
+    """Map each word to a resume chunk and record the first word of each.
+
+    A chunk is a short run of sentences (~60 words at most, and a new layout
+    block always starts a new one). When a session resumes, the listener
+    starts at the chunk they were reading, with the surrounding sentences as
+    context, instead of the whole page. The desktop app and the bar bridge
+    share this partition, so a saved chunk means the same text in both.
+    """
+    word_chunk: list[int] = []
+    chunk_first_word: list[int] = []
+    chunk = 0
+    chunk_words = 0
+    block = None
+    for word in words:
+        if not word.text.strip():
+            continue
+        if block is not None and word.block != block:
+            chunk += 1
+            chunk_words = 0
+        if chunk_words >= max_words:
+            chunk += 1
+            chunk_words = 0
+        block = word.block
+        word_chunk.append(chunk)
+        if chunk >= len(chunk_first_word):
+            chunk_first_word.append(len(word_chunk) - 1)
+        chunk_words += 1
+        stripped = word.text.rstrip("\"'”’»)]}")
+        if stripped.endswith((".", "!", "?", "…")):
+            chunk += 1
+            chunk_words = 0
+    return word_chunk, chunk_first_word
+
+
 class BoundaryMapper:
     """Incrementally match voice timing events to the page's word rectangles."""
 

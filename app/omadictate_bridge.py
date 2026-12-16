@@ -30,6 +30,7 @@ from pdf_read_aloud_engine import (  # noqa: E402
     analyze_page,
     extract_page,
     page_count,
+    reading_chunks,
     stream_page,
 )
 
@@ -72,7 +73,10 @@ def read_state() -> tuple[dict, str, int]:
         if isinstance(saved_docs, dict):
             for path, entry in list(saved_docs.items())[:500]:
                 if isinstance(entry, dict) and isinstance(entry.get("page"), int):
-                    documents[str(path)] = {"page": max(0, entry["page"])}
+                    item = {"page": max(0, entry["page"])}
+                    if isinstance(entry.get("paragraph"), int):
+                        item["paragraph"] = max(0, entry["paragraph"])
+                    documents[str(path)] = item
         if isinstance(raw.get("last_document"), str):
             last = raw["last_document"]
     if not last or not Path(last).is_file():
@@ -83,6 +87,57 @@ def read_state() -> tuple[dict, str, int]:
                 break
     page = int(documents.get(last, {}).get("page", 0))
     return settings, last, page
+
+
+def read_paragraph(path: str) -> int:
+    if not path:
+        return 0
+    try:
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    docs = raw.get("documents") if isinstance(raw, dict) else None
+    entry = docs.get(path) if isinstance(docs, dict) else None
+    value = entry.get("paragraph") if isinstance(entry, dict) else None
+    return max(0, int(value)) if isinstance(value, int) else 0
+
+
+_last_paragraph_save = (0.0, 0, 0)
+
+
+def save_paragraph(path: str, page: int, paragraph: int) -> None:
+    try:
+        raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            raw = {}
+    except (OSError, ValueError):
+        raw = {}
+    documents = raw.get("documents")
+    if not isinstance(documents, dict):
+        documents = {}
+        raw["documents"] = documents
+    entry = documents.get(path)
+    if not isinstance(entry, dict):
+        entry = {}
+        documents[path] = entry
+    global _last_paragraph_save
+    now = time.time()
+    last_t, last_page, last_para = _last_paragraph_save
+    if entry.get("paragraph") == int(paragraph) and entry.get("page") == int(page):
+        return
+    if now - last_t < 0.8 and last_page == int(page) and last_para == int(paragraph):
+        return
+    _last_paragraph_save = (now, int(page), int(paragraph))
+    entry["paragraph"] = int(paragraph)
+    entry["page"] = int(page)
+    raw["last_document"] = path
+    try:
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        tmp = STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(raw, indent=2), encoding="utf-8")
+        os.replace(tmp, STATE_FILE)
+    except OSError:
+        pass
 
 
 def save_page(path: str, page: int) -> None:
@@ -103,6 +158,7 @@ def save_page(path: str, page: int) -> None:
     changed = entry.get("page") != int(page) or raw.get("last_document") != path
     entry["page"] = int(page)
     raw["last_document"] = path
+    entry.setdefault("paragraph", 0)
     if not changed:
         return
     try:
@@ -218,6 +274,10 @@ class Bridge:
         self.active_phrase = 0
         self.active_words: set[int] = set()
         self.active_word_index: int | None = None
+        self.paragraph_first_word: list[int] = []
+        self.paragraph_for_word: dict[int, int] = {}
+        self.resume_paragraph = 0
+        self.current_paragraph = 0
 
         self.reading = False
         self.paused = False
@@ -232,6 +292,8 @@ class Bridge:
 
         self.status = "empty"
         self.error = ""
+        self.shutting_down = False
+        self.has_stdin = True
         self.state_signature: tuple[int, int] | None = None
 
     # ------------------------------------------------------------- audio --
@@ -251,10 +313,17 @@ class Bridge:
             self.request_page(page_index)
             return
         page_data, analysis = cached
-        words = analysis.speech_words(
+        full_words = analysis.speech_words(
             bool(self.settings.get("skip_graphics")),
             bool(self.settings.get("skip_line_numbers")),
         )
+        start_word = 0
+        if self.resume_paragraph and self.paragraph_first_word:
+            index = max(0, min(int(self.resume_paragraph), len(self.paragraph_first_word) - 1))
+            start_word = self.paragraph_first_word[index]
+        self.resume_paragraph = 0
+        self.current_paragraph = self.paragraph_for_word.get(start_word, 0)
+        words = full_words[start_word:]
         text = " ".join(word.text for word in words)
         if not text.strip():
             self.advance_after(page_index)
@@ -430,10 +499,14 @@ class Bridge:
             bool(self.settings.get("skip_line_numbers")),
         )
         self.phrases, self.token_index = build_phrases(words)
+        word_chunk, self.paragraph_first_word = reading_chunks(words)
+        self.paragraph_for_word = dict(enumerate(word_chunk))
         self.text_cursor = 0
         self.active_phrase = 0
         self.active_words = set()
         self.active_word_index = None
+        self.resume_paragraph = int(getattr(self, "loaded_paragraph", 0) or 0)
+        self.loaded_paragraph = 0
         if not self.reading:
             self.status = "ready"
             self.error = ""
@@ -461,6 +534,18 @@ class Bridge:
             self.token_index[start_index + k][2] for k in range(len(tokens))
         }
         self.active_word_index = min(self.active_words) if self.active_words else None
+        paragraph = self.paragraph_for_word.get(self.active_word_index) if self.active_word_index is not None else None
+        if paragraph is not None and paragraph != self.current_paragraph:
+            self.current_paragraph = paragraph
+            if self.pdf_path is not None:
+                save_paragraph(str(self.pdf_path), self.current_page, paragraph)
+                self.state_signature = self.read_state_signature()
+
+    def token_start_for_word(self, word_index: int) -> int:
+        for index, (_token, _phrase, word) in enumerate(self.token_index):
+            if word >= word_index:
+                return index
+        return len(self.token_index)
 
     def emit_view(self, force: bool = False) -> None:
         lines: list[list[list]] = [[] for _ in range(5)]
@@ -528,13 +613,18 @@ class Bridge:
                 ("page-ready", (book_token, page_index, None, None, str(error)))
             )
 
-    def load_book(self, path: str, page: int) -> None:
+    def load_book(self, path: str, page: int, paragraph: int = 0) -> None:
         self.stop_reading(silent=True)
         self.book_token += 1
         self.pdf_path = None
         self.title = ""
         self.total = 0
         self.current_page = 0
+        self.current_paragraph = int(paragraph or 0)
+        self.resume_paragraph = 0
+        self.loaded_paragraph = int(paragraph or 0)
+        self.paragraph_first_word = []
+        self.paragraph_for_word = {}
         self.page_data = None
         self.analysis = None
         self.phrases = []
@@ -584,6 +674,7 @@ class Bridge:
 
     def sync_state(self) -> None:
         settings, last, page = read_state()
+        paragraph = read_paragraph(last)
         if self.reading:
             # Keep the current reading session; pick up settings next time.
             self.settings = settings
@@ -592,11 +683,16 @@ class Bridge:
         self.settings = settings
         if last:
             same = self.pdf_path is not None and str(self.pdf_path) == last
-            if not same or page != self.current_page or self.page_data is None:
-                if same and page != self.current_page and self.page_data is not None:
+            if (
+                not same
+                or page != self.current_page
+                or paragraph != self.current_paragraph
+                or self.page_data is None
+            ):
+                if same and self.page_data is not None:
                     # The desktop app continued this book on another page.
                     self.stop_reading(silent=True)
-                self.load_book(last, page)
+                self.load_book(last, page, paragraph)
         elif self.pdf_path is not None:
             self.load_book("", 0)
 
@@ -642,6 +738,11 @@ class Bridge:
         self.active_word_index = None
         self.text_cursor = 0
         self.active_phrase = 0
+        if not silent and self.page_data is not None and not self.shutting_down:
+            self.resume_paragraph = self.current_paragraph
+            if self.pdf_path is not None:
+                save_paragraph(str(self.pdf_path), self.current_page, self.current_paragraph)
+                self.state_signature = self.read_state_signature()
         if not silent:
             self.error = ""
             self.status = "ready" if self.page_data is not None else (
@@ -674,8 +775,12 @@ class Bridge:
             self.active_word_index = None
             return
         self.current_page = next_index
+        self.current_paragraph = 0
+        self.resume_paragraph = 0
         if self.pdf_path is not None:
             save_page(str(self.pdf_path), next_index)
+            save_paragraph(str(self.pdf_path), next_index, 0)
+            self.state_signature = self.read_state_signature()
         self.page_data = None
         self.analysis = None
         self.phrases = []
@@ -799,6 +904,7 @@ class Bridge:
             self.stop_reading(silent=True)
             self.loop.quit()
         elif command == "quit":
+            self.shutting_down = True
             self.loop.quit()
 
     # ------------------------------------------------------------- main ---
@@ -806,9 +912,11 @@ class Bridge:
     def tick(self) -> bool:
         self.process_events()
         signature = self.read_state_signature()
-        if signature != self.state_signature:
+        if signature != self.state_signature and not self.reading:
             self.state_signature = signature
             self.sync_state()
+        elif signature != self.state_signature:
+            self.state_signature = signature
         self.poll_bus()
         self.update_highlight()
         self.emit_view()
@@ -820,14 +928,19 @@ class Bridge:
                 self.events.put(("command", line))
         except (OSError, ValueError):
             pass
+        if self.has_stdin:
+            self.events.put(("command", "quit"))
 
     def run(self) -> None:
-        threading.Thread(target=self.read_stdin, daemon=True).start()
+        self.has_stdin = sys.stdin is not None and not sys.stdin.closed
+        if self.has_stdin:
+            threading.Thread(target=self.read_stdin, daemon=True).start()
         self.state_signature = self.read_state_signature()
         self.sync_state()
         self.emit_view(force=True)
         GLib.timeout_add(40, self.tick)
         self.loop.run()
+        self.shutting_down = True
         self.stop_reading(silent=True)
 
 
