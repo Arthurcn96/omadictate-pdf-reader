@@ -901,7 +901,8 @@ class OmadictateApp(Adw.Application):
         transport_group.set_valign(Gtk.Align.CENTER)
         self.play_button = Gtk.Button()
         self.play_content = self.button_content("media-playback-start-symbolic", _t("play"))
-        self.play_content.add_css_class("play-content")
+        self.play_label = self.play_content.get_last_child()
+        self.play_label.add_css_class("play-label")
         self.play_button.set_child(self.play_content)
         self.play_button.set_tooltip_text(_t("play"))
         self.play_button.add_css_class("accent-button")
@@ -1771,13 +1772,13 @@ class OmadictateApp(Adw.Application):
 
         Stop (or reaching the end) restores it.
         """
-        if not hasattr(self, "play_content"):
+        if not hasattr(self, "play_label"):
             return
         if visible:
-            self.play_content.remove_css_class("play-hidden")
+            self.play_label.remove_css_class("play-hidden")
             self.play_button.set_tooltip_text(_t("play"))
         else:
-            self.play_content.add_css_class("play-hidden")
+            self.play_label.add_css_class("play-hidden")
             self.play_button.set_tooltip_text(_t("resume"))
 
     def stop_reading(self, _button, update_status: bool = True) -> None:
@@ -1976,8 +1977,8 @@ class OmadictateApp(Adw.Application):
                     font-weight: 600;
                 }}
                 .accent-button:hover {{ background-color: {foreground}; }}
-                .play-content {{ transition: opacity 240ms ease; opacity: 1; }}
-                .play-content.play-hidden {{ opacity: 0; }}
+                .play-label {{ transition: opacity 240ms ease; opacity: 1; }}
+                .play-label.play-hidden {{ opacity: 0; }}
                 textview.reading {{ background-color: {background}; color: {foreground}; }}
                 textview.reading > text {{ font-size: 14pt; }}
                 .book-tile {{ padding: 8px; border-radius: 10px; background: alpha({selection}, 0.35); }}
