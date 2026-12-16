@@ -19,6 +19,7 @@ BarWidget {
   property bool hasDoc: false
   property string bookTitle: ""
   property string docPath: ""
+  property color highlightColor: "#FFD166"
   property int pageNumber: 0
   property int pageTotal: 0
   property bool reading: false
@@ -63,6 +64,7 @@ BarWidget {
     root.hasDoc = view.hasDoc === true
     root.bookTitle = String(view.title || "")
     root.docPath = String(view.path || "")
+    root.highlightColor = String(view.highlightColor || "#FFD166")
     root.pageNumber = Number(view.page || 0)
     root.pageTotal = Number(view.total || 0)
     root.reading = view.reading === true
@@ -316,7 +318,7 @@ BarWidget {
                       required property var modelData
                       textFormat: Text.PlainText
                       text: String(modelData[0])
-                      color: modelData[1] === true ? root.accentColor : root.popupText
+                      color: modelData[1] === true ? root.highlightColor : root.popupText
                       font.family: Style.font.family
                       font.pixelSize: Style.font.title
                       font.bold: modelData[1] === true

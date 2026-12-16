@@ -37,6 +37,8 @@ Gst.init(None)
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omadictate"
 STATE_FILE = STATE_DIR / "state.json"
 
+HIGHLIGHT_COLORS = ("#FFD166", "#67E8B3", "#63B3FF", "#FF7BAC", "#B794F4")
+
 DEFAULT_SETTINGS = {
     "voice": "en-US-AvaMultilingualNeural",
     "rate": 165,
@@ -460,9 +462,11 @@ class Bridge:
                         [word_text, offset == 0 and word_index in self.active_words]
                         for word_text, word_index in self.phrases[index]
                     ]
+        color_index = max(0, min(len(HIGHLIGHT_COLORS) - 1, int(self.settings.get("color", 0))))
         view = {
             "type": "view",
             "hasDoc": self.pdf_path is not None,
+            "highlightColor": HIGHLIGHT_COLORS[color_index],
             "title": self.title,
             "path": str(self.pdf_path) if self.pdf_path else "",
             "page": self.current_page + 1 if self.pdf_path else 0,
