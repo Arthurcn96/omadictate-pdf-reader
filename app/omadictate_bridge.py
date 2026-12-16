@@ -15,6 +15,7 @@ import os
 import queue
 import sys
 import threading
+import time
 from pathlib import Path
 
 import gi
@@ -36,6 +37,7 @@ Gst.init(None)
 
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omadictate"
 STATE_FILE = STATE_DIR / "state.json"
+HANDOFF_FILE = STATE_DIR / "handoff.json"
 
 HIGHLIGHT_COLORS = ("#FFD166", "#67E8B3", "#63B3FF", "#FF7BAC", "#B794F4")
 
@@ -210,6 +212,7 @@ class Bridge:
         self.text_cursor = 0
         self.active_phrase = 0
         self.active_words: set[int] = set()
+        self.active_word_index: int | None = None
 
         self.reading = False
         self.paused = False
@@ -224,6 +227,7 @@ class Bridge:
 
         self.status = "empty"
         self.error = ""
+        self.state_signature: tuple[int, int] | None = None
 
     # ------------------------------------------------------------- audio --
 
@@ -424,6 +428,7 @@ class Bridge:
         self.text_cursor = 0
         self.active_phrase = 0
         self.active_words = set()
+        self.active_word_index = None
         if not self.reading:
             self.status = "ready"
             self.error = ""
@@ -450,6 +455,7 @@ class Bridge:
         self.active_words = {
             self.token_index[start_index + k][2] for k in range(len(tokens))
         }
+        self.active_word_index = min(self.active_words) if self.active_words else None
 
     def emit_view(self, force: bool = False) -> None:
         lines: list[list[list]] = [[] for _ in range(5)]
@@ -529,6 +535,7 @@ class Bridge:
         self.token_index = []
         self.active_phrase = 0
         self.active_words = set()
+        self.active_word_index = None
         self.page_cache.clear()
         self.pending_pages.clear()
         self.status = "empty"
@@ -550,16 +557,39 @@ class Bridge:
         self.status = "loading"
         self.request_page(self.current_page)
 
+    def read_state_signature(self) -> tuple[int, int] | None:
+        try:
+            info = STATE_FILE.stat()
+        except OSError:
+            return None
+        return (info.st_mtime_ns, info.st_size)
+
+    def clear_stale_handoff(self) -> None:
+        try:
+            raw = json.loads(HANDOFF_FILE.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        created = raw.get("created") if isinstance(raw, dict) else None
+        if not isinstance(created, (int, float)) or time.time() - created > 60:
+            try:
+                HANDOFF_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+
     def sync_state(self) -> None:
         settings, last, page = read_state()
         if self.reading:
             # Keep the current reading session; pick up settings next time.
             self.settings = settings
             return
+        self.clear_stale_handoff()
         self.settings = settings
         if last:
             same = self.pdf_path is not None and str(self.pdf_path) == last
             if not same or page != self.current_page or self.page_data is None:
+                if same and page != self.current_page and self.page_data is not None:
+                    # The desktop app continued this book on another page.
+                    self.stop_reading(silent=True)
                 self.load_book(last, page)
         elif self.pdf_path is not None:
             self.load_book("", 0)
@@ -582,6 +612,7 @@ class Bridge:
         self.text_cursor = 0
         self.active_phrase = 0
         self.active_words = set()
+        self.active_word_index = None
         self.status = "analyzing"
         self.error = ""
         cached = self.page_cache.get(self.current_page)
@@ -602,6 +633,7 @@ class Bridge:
         self.active_highlights = []
         self.last_highlight_index = None
         self.active_words = set()
+        self.active_word_index = None
         self.text_cursor = 0
         self.active_phrase = 0
         if not silent:
@@ -633,6 +665,7 @@ class Bridge:
             self.status = "ready" if self.page_data is not None else "empty"
             self.active_phrase = 0
             self.active_words = set()
+            self.active_word_index = None
             return
         self.current_page = next_index
         if self.pdf_path is not None:
@@ -643,6 +676,7 @@ class Bridge:
         self.token_index = []
         self.active_phrase = 0
         self.active_words = set()
+        self.active_word_index = None
         self.text_cursor = 0
         self.active_page = None
         self.active_highlights = []
@@ -705,6 +739,31 @@ class Bridge:
                 self.status = "error"
                 self.error = str(error)
 
+    def write_handoff(self) -> None:
+        target = str(self.pdf_path) if self.pdf_path else ""
+        if not target:
+            try:
+                HANDOFF_FILE.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        save_page(target, self.current_page)
+        payload = {
+            "path": target,
+            "page": self.current_page,
+            "word": self.active_word_index if self.active_word_index is not None else 0,
+            "reading": self.reading,
+            "paused": self.paused,
+            "created": time.time(),
+        }
+        try:
+            STATE_DIR.mkdir(parents=True, exist_ok=True)
+            tmp = HANDOFF_FILE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload), encoding="utf-8")
+            os.replace(tmp, HANDOFF_FILE)
+        except OSError:
+            pass
+
     def handle_command(self, line: str) -> None:
         command = line.strip().lower()
         if not command:
@@ -729,6 +788,10 @@ class Bridge:
             self.stop_reading()
         elif command == "sync":
             self.sync_state()
+        elif command == "handoff":
+            self.write_handoff()
+            self.stop_reading(silent=True)
+            self.loop.quit()
         elif command == "quit":
             self.loop.quit()
 
@@ -736,6 +799,10 @@ class Bridge:
 
     def tick(self) -> bool:
         self.process_events()
+        signature = self.read_state_signature()
+        if signature != self.state_signature:
+            self.state_signature = signature
+            self.sync_state()
         self.poll_bus()
         self.update_highlight()
         self.emit_view()
@@ -750,6 +817,7 @@ class Bridge:
 
     def run(self) -> None:
         threading.Thread(target=self.read_stdin, daemon=True).start()
+        self.state_signature = self.read_state_signature()
         self.sync_state()
         self.emit_view(force=True)
         GLib.timeout_add(40, self.tick)

@@ -342,23 +342,38 @@ def _tokens(text: str) -> list[str]:
     ]
 
 
+def _raw_tokens(text: str) -> list[str]:
+    return [token for token in re.findall(r"[^\s]+", text, re.UNICODE)]
+
+
 class BoundaryMapper:
     """Incrementally match voice timing events to the page's word rectangles."""
 
     def __init__(self, words: tuple[WordBox, ...]) -> None:
         self.words = words
-        self.tokens = [
-            (token, word_index)
-            for word_index, word in enumerate(words)
-            for token in _tokens(word.text)
+        self.tokens: list[tuple[str, int]] = []
+        for word_index, word in enumerate(words):
+            for token in _tokens(word.text):
+                self.tokens.append((token, word_index))
+        # Punctuation-only words ("?", "·") produce no tokens; remember them
+        # so a boundary that names the punctuation alone can still highlight
+        # the word the voice just passed.
+        self.raw_words = [
+            (word_index, _tokens(word.text)) for word_index, word in enumerate(words)
         ]
         self.cursor = 0
+        self.raw_cursor = 0
 
     def add(self, boundary: dict[str, object]) -> TimedHighlight | None:
         spoken = str(boundary.get("text", ""))
         spoken_tokens = _tokens(spoken)
         if not spoken_tokens:
-            return None
+            match = self._match_punctuation(spoken, boundary)
+            if match is not None:
+                return match
+            spoken_tokens = _raw_tokens(spoken)
+            if not spoken_tokens:
+                return None
 
         match_start = None
         last_start = len(self.tokens) - len(spoken_tokens)
@@ -383,13 +398,56 @@ class BoundaryMapper:
         span = min(len(spoken_tokens), len(self.tokens) - match_start)
         indexes = sorted({self.tokens[match_start + offset][1] for offset in range(span)})
         self.cursor = match_start + span
+        first_word = self.tokens[match_start][1]
+        self.raw_cursor = max(self.raw_cursor, first_word + 1)
+        spoken_highlight = spoken
+        if not _tokens(spoken):
+            # The voice only named punctuation; highlight the word it belongs to.
+            for word_index, _tokens_in_word in self.raw_words[first_word:]:
+                if self.words[word_index].text.strip():
+                    spoken_highlight = self.words[word_index].text
+                    break
         start_ticks = int(boundary.get("offset", 0))
         end_ticks = start_ticks + int(boundary.get("duration", 0))
         return TimedHighlight(
             start_ticks / 10_000_000,
             end_ticks / 10_000_000,
             tuple(self.words[index].rect for index in indexes),
-            spoken,
+            spoken_highlight,
+        )
+
+    def _match_punctuation(
+        self, spoken: str, boundary: dict[str, object]
+    ) -> TimedHighlight | None:
+        """Match a boundary that names only punctuation, e.g. "?" or "·"."""
+        raw = _raw_tokens(spoken)
+        if len(raw) != 1:
+            return None
+        symbol = raw[0]
+        for word_index, word_tokens in self.raw_words[self.raw_cursor:]:
+            text = self.words[word_index].text
+            if word_tokens:
+                # The token norm only contains punctuation; find it if the
+                # word carries it as a standalone or trailing symbol.
+                if symbol in text and symbol not in word_tokens:
+                    self.raw_cursor = max(self.raw_cursor, word_index + 1)
+                    return self._highlight_word(word_index, spoken, boundary)
+                continue
+            if symbol in text:
+                self.raw_cursor = max(self.raw_cursor, word_index + 1)
+                return self._highlight_word(word_index, spoken, boundary)
+        return None
+
+    def _highlight_word(
+        self, word_index: int, spoken: str, boundary: dict[str, object]
+    ) -> TimedHighlight:
+        start_ticks = int(boundary.get("offset", 0))
+        end_ticks = start_ticks + int(boundary.get("duration", 0))
+        return TimedHighlight(
+            start_ticks / 10_000_000,
+            end_ticks / 10_000_000,
+            (self.words[word_index].rect,),
+            self.words[word_index].text,
         )
 
 

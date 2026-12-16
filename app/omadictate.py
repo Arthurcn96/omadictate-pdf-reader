@@ -14,6 +14,7 @@ import os
 import queue
 import sys
 import threading
+import time
 import tomllib
 from pathlib import Path
 
@@ -44,6 +45,7 @@ DOMAIN = "io.github.neotech3000.omadictatepdfreader"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omadictate"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omadictate"
 STATE_FILE = STATE_DIR / "state.json"
+HANDOFF_FILE = STATE_DIR / "handoff.json"
 THEME_COLORS = Path.home() / ".local/state/omarchy/current/theme/colors.toml"
 
 VOICES = (
@@ -362,6 +364,8 @@ class OmadictateApp(Adw.Application):
         self.paused = False
         self.active_page: int | None = None
         self.waiting_page: int | None = None
+        self.resume_word: int | None = None
+        self.active_start_word = 0
         self.active_highlights: list[TimedHighlight] = []
         self.last_highlight_index: int | None = None
         self.player: Gst.Pipeline | None = None
@@ -376,6 +380,7 @@ class OmadictateApp(Adw.Application):
     def do_activate(self) -> None:
         if self.window:
             self.window.present()
+            self.apply_handoff()
             return
 
         self.window = Adw.ApplicationWindow(application=self)
@@ -468,14 +473,42 @@ class OmadictateApp(Adw.Application):
         self.zoom_box.set_visible(self.view_mode == "pdf")
         self.set_controls()
 
+        handed_off = self.apply_handoff()
         pending = getattr(self, "pending_path", None)
-        if pending:
+        if not handed_off and pending:
             self.set_pdf(Path(pending))
-        elif getattr(self, "start_library", False):
+        elif not handed_off and getattr(self, "start_library", False):
             self.stack.set_visible_child_name("library")
             self.scan_library()
         if getattr(self, "start_settings", False):
             GLib.timeout_add(150, self._open_settings_deferred)
+
+    def apply_handoff(self) -> bool:
+        """Continue a reading session handed over from the bar popup."""
+        try:
+            raw = json.loads(HANDOFF_FILE.read_text(encoding="utf-8"))
+            HANDOFF_FILE.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            return False
+        if not self.window or not isinstance(raw, dict):
+            return False
+        created = raw.get("created")
+        if not isinstance(created, (int, float)) or time.time() - created > 60:
+            return False
+        path = raw.get("path")
+        if not isinstance(path, str) or not Path(path).is_file():
+            return False
+        page = raw.get("page", 0)
+        word = raw.get("word", 0)
+        page = max(0, int(page)) if isinstance(page, (int, float)) else 0
+        word = max(0, int(word)) if isinstance(word, (int, float)) else 0
+        reading = raw.get("reading") is True
+        self.store.remember_page(path, page)
+        self.set_pdf(Path(path))
+        if reading:
+            self.resume_word = word
+            self.autoplay = True
+        return True
 
     def _open_settings_deferred(self) -> bool:
         self.gear_button.set_active(True)
@@ -1237,6 +1270,8 @@ class OmadictateApp(Adw.Application):
         if path.suffix.lower() != ".pdf" or not path.is_file():
             return
         self.stop_reading(None, update_status=False)
+        self.resume_word = None
+        self.active_start_word = 0
         self.document_token += 1
         token = self.document_token
         self.pdf_path = path
@@ -1576,6 +1611,24 @@ class OmadictateApp(Adw.Application):
         self.active_phrase_index = 0
         self.render_lyrics()
 
+    def token_start_for_word(self, word_index: int) -> int:
+        for index, (_token, _phrase, word) in enumerate(self.text_token_index):
+            if word >= word_index:
+                return index
+        return len(self.text_token_index)
+
+    def position_text_at_word(self, word_index: int, render: bool = True) -> None:
+        if not self.text_token_index:
+            return
+        pos = self.token_start_for_word(word_index)
+        if pos >= len(self.text_token_index):
+            return
+        self.text_cursor = pos
+        self.active_phrase_index = self.text_token_index[pos][1]
+        self.active_word_indices = {self.text_token_index[pos][2]}
+        if render:
+            self.render_lyrics()
+
     def lyric_markup(self, phrase: dict) -> str:
         parts = []
         color = self.current_color()
@@ -1676,11 +1729,24 @@ class OmadictateApp(Adw.Application):
         """
         if not self.reading or self.active_page is None:
             return
+        floor = 0
+        if self.active_start_word > 0 and self.text_token_index:
+            floor = min(
+                self.token_start_for_word(self.active_start_word),
+                len(self.text_token_index) - 1,
+            )
+        if self.text_token_index:
+            self.text_cursor = floor
+            self.active_phrase_index = self.text_token_index[floor][1]
+            self.active_word_indices = {self.text_token_index[floor][2]}
         active_index = self.current_highlight_index()
         if active_index is None:
+            self.render_lyrics()
             return
-        self.text_cursor = 0
-        self.active_phrase_index = 0 if self.text_phrases else None
+        self.text_cursor = floor
+        self.active_phrase_index = (
+            self.text_token_index[floor][1] if self.text_token_index else None
+        )
         self.active_word_indices = set()
         for index, item in enumerate(self.active_highlights[: active_index + 1]):
             self.apply_text_highlight(
@@ -1741,7 +1807,8 @@ class OmadictateApp(Adw.Application):
         self.waiting_page = index
         self.active_highlights = []
         self.last_highlight_index = None
-        # Reading always starts at the beginning of the page's text again.
+        self.active_start_word = 0
+        # Reading starts at the beginning of the page unless resuming.
         self.text_cursor = 0
         self.active_phrase_index = 0 if self.text_phrases else None
         self.active_word_indices = set()
@@ -1774,19 +1841,27 @@ class OmadictateApp(Adw.Application):
         if analysis is None:
             self.request_analysis(page_index)
             return
-        words = analysis.speech_words(
+        full_words = analysis.speech_words(
             bool(self.skip_graphics.get_active()),
             bool(self.skip_line_numbers.get_active()),
         )
+        start_word = 0
+        if self.resume_word is not None and full_words:
+            start_word = max(0, min(len(full_words) - 1, int(self.resume_word)))
+        self.resume_word = None
+        self.active_start_word = start_word
+        words = full_words[start_word:]
         text = " ".join(word.text for word in words)
         if not text.strip():
             self.title_widget.set_subtitle(_t("skipped").format(n=page_index + 1))
             self._advance_after(page_index)
             return
         if self.view_mode == "text":
-            self.fill_text(words)
+            self.fill_text(full_words)
             self.text_spans_page = page_index
             self.clear_text_highlight()
+            if start_word > 0:
+                self.position_text_at_word(start_word)
             self.stack.set_visible_child_name("text")
         voice = self.current_voice()
         boundary = "SentenceBoundary" if self.highlight_mode.get_selected() == 1 else "WordBoundary"
@@ -1947,6 +2022,8 @@ class OmadictateApp(Adw.Application):
             self.store.remember_page(str(self.pdf_path), next_index)
         self.sync_page_entry()
         self.waiting_page = next_index
+        self.resume_word = None
+        self.active_start_word = 0
         self.title_widget.set_subtitle(_t("analyzing").format(n=next_index + 1))
         if self.view_mode == "pdf":
             self.request_page_render(next_index)
@@ -2054,6 +2131,8 @@ class OmadictateApp(Adw.Application):
         self.active_highlights = []
         self.active_rects = ()
         self.last_highlight_index = None
+        self.resume_word = None
+        self.active_start_word = 0
         self.clear_text_highlight()
         if self.highlight_layer:
             self.highlight_layer.queue_draw()
@@ -2074,6 +2153,7 @@ class OmadictateApp(Adw.Application):
         self.active_highlights = []
         self.active_rects = ()
         self.last_highlight_index = None
+        self.active_start_word = 0
         self.clear_text_highlight()
         self.set_play_face(True)
         self.set_controls()

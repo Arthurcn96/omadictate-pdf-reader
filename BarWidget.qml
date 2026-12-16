@@ -28,6 +28,7 @@ BarWidget {
   property string errorText: ""
   property var lines: [[], [], [], [], []]
   property bool bridgeFailed: false
+  property bool pendingOpenApp: false
 
   readonly property var tickerWords: {
     var out = ["", "", "", "", ""]
@@ -130,7 +131,7 @@ BarWidget {
   }
 
   function maybeQuitBridge() {
-    if (root.popupOpen || root.reading) {
+    if (root.popupOpen || root.reading || root.pendingOpenApp) {
       quitTimer.stop()
       killTimer.stop()
     } else if (bridge.running) {
@@ -138,13 +139,26 @@ BarWidget {
     }
   }
 
-  function openBigApp() {
-    if (root.reading) root.postCommand("stop")
-    root.popupOpen = false
+  function launchBigApp() {
+    root.pendingOpenApp = false
+    handoffTimer.stop()
     var args = [root.homeDir + "/.local/bin/omadictate-pdf-reader"]
     if (root.docPath !== "") args.push(root.docPath)
     Quickshell.execDetached(args)
     root.maybeQuitBridge()
+  }
+
+  function openBigApp() {
+    root.pendingOpenApp = true
+    root.popupOpen = false
+    quitTimer.stop()
+    killTimer.stop()
+    if (bridge.running) {
+      bridge.write("handoff\n")
+      handoffTimer.restart()
+    } else {
+      root.launchBigApp()
+    }
   }
 
   Item {
@@ -237,6 +251,17 @@ BarWidget {
     }
   }
 
+  Timer {
+    id: handoffTimer
+    interval: 1200
+    repeat: false
+    onTriggered: {
+      if (!root.pendingOpenApp) return
+      if (bridge.running) bridge.running = false
+      root.launchBigApp()
+    }
+  }
+
   Process {
     id: bridge
     running: false
@@ -265,6 +290,10 @@ BarWidget {
       }
     }
     onExited: function(exitCode) {
+      if (root.pendingOpenApp) {
+        root.launchBigApp()
+        return
+      }
       if (root.popupOpen && exitCode !== 0) {
         root.bridgeFailed = true
         root.status = "error"
