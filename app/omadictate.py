@@ -624,9 +624,12 @@ class OmadictateApp(Adw.Application):
         self.library_page = self.build_library()
         self.stack.add_named(self.library_page, "library")
 
-        main.append(self.stack)
-        main.append(self.build_transport())
-        return main
+        # The transport is a real toolbar bottom bar, so a tall page can
+        # scroll inside the stack but can never push the controls off-screen.
+        inner = Adw.ToolbarView()
+        inner.set_content(self.stack)
+        inner.add_bottom_bar(self.build_transport())
+        return inner
 
     # ------------------------------------------------------------ library --
 
@@ -866,12 +869,12 @@ class OmadictateApp(Adw.Application):
         self.play_button = Gtk.Button()
         self.play_button.set_child(self.button_content("media-playback-start-symbolic", _t("play")))
         self.play_button.add_css_class("accent-button")
-        self.play_button.connect("clicked", self.start_reading)
+        self.play_button.connect("clicked", self.on_play_clicked)
         bar.append(self.play_button)
 
         self.pause_button = Gtk.Button()
         self.pause_button.set_child(self.button_content("media-playback-pause-symbolic", _t("pause")))
-        self.pause_button.connect("clicked", self.toggle_pause)
+        self.pause_button.connect("clicked", self.on_pause_clicked)
         bar.append(self.pause_button)
 
         self.stop_button = Gtk.Button.new_from_icon_name("media-playback-stop-symbolic")
@@ -892,6 +895,13 @@ class OmadictateApp(Adw.Application):
         self.view_toggle.append(self.pdf_toggle)
         self.view_toggle.append(self.text_toggle)
         bar.append(self.view_toggle)
+
+        # Transport buttons should never keep keyboard focus, otherwise Space
+        # would re-trigger the last clicked button instead of play/pause.
+        for button in (self.prev_button, self.next_button, self.play_button,
+                       self.pause_button, self.stop_button,
+                       self.pdf_toggle, self.text_toggle):
+            button.set_can_focus(False)
 
         # Zoom (PDF mode only)
         self.zoom_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=4)
@@ -927,6 +937,21 @@ class OmadictateApp(Adw.Application):
 
     # ------------------------------------------------------------ shortcuts --
 
+    def focus_is_editable(self) -> bool:
+        """True when the focused widget is the page entry or inside it.
+
+        Gtk.Entry focuses an internal Gtk.Text, so Entry.has_focus() is False
+        while the user is typing in the page field.
+        """
+        if not self.window:
+            return False
+        node = self.window.get_focus()
+        while node is not None:
+            if node is self.page_entry or isinstance(node, Gtk.Editable):
+                return True
+            node = node.get_parent()
+        return False
+
     def on_key_pressed(self, _controller, keyval: int, _keycode: int, state: Gdk.ModifierType) -> bool:
         name = Gdk.keyval_name(keyval) or ""
         ctrl = bool(state & Gdk.ModifierType.CONTROL_MASK)
@@ -939,7 +964,7 @@ class OmadictateApp(Adw.Application):
         if ctrl:
             return False
         if name in ("space", "Return", "KP_Enter"):
-            if self.page_entry.has_focus():
+            if self.focus_is_editable():
                 return False
             if self.reading:
                 self.toggle_pause()
@@ -1432,6 +1457,10 @@ class OmadictateApp(Adw.Application):
         self.show_page(index)
         self._prepare_audio(index)
 
+    def _focus_entry(self) -> bool:
+        self.page_entry.grab_focus()
+        return GLib.SOURCE_REMOVE
+
     def _autoplay_start(self) -> bool:
         self.start_reading()
         return GLib.SOURCE_REMOVE
@@ -1480,9 +1509,6 @@ class OmadictateApp(Adw.Application):
         self.waiting_page = None
         self.active_rects = ()
         self.last_highlight_index = None
-        self.pause_button.set_child(
-            self.button_content("media-playback-pause-symbolic", _t("pause"))
-        )
         self.title_widget.set_subtitle(_t("connecting"))
         bus = pipeline.get_bus()
         bus.add_signal_watch()
@@ -1663,26 +1689,43 @@ class OmadictateApp(Adw.Application):
                 self.highlight_layer.queue_draw()
         return GLib.SOURCE_CONTINUE
 
+    def on_play_clicked(self, *_args) -> None:
+        if self.reading:
+            if self.paused:
+                self.resume_reading()
+        else:
+            self.start_reading()
+
+    def on_pause_clicked(self, *_args) -> None:
+        if self.reading and not self.paused:
+            self.pause_reading()
+
     def toggle_pause(self, *_args) -> None:
-        if not self.reading or not self.player:
+        if not self.reading:
             return
         if self.paused:
-            self.player.set_state(Gst.State.PLAYING)
-            self.paused = False
-            self.pause_button.set_child(
-                self.button_content("media-playback-pause-symbolic", _t("pause"))
-            )
-            page = self.active_page if self.active_page is not None else self.current_page
-            self.title_widget.set_subtitle(
-                _t("reading").format(n=page + 1, total=len(self.pages))
-            )
-        elif self.active_page is not None:
-            self.player.set_state(Gst.State.PAUSED)
-            self.paused = True
-            self.pause_button.set_child(
-                self.button_content("media-playback-play-symbolic", _t("resume"))
-            )
-            self.title_widget.set_subtitle(_t("paused"))
+            self.resume_reading()
+        else:
+            self.pause_reading()
+
+    def pause_reading(self) -> None:
+        if not self.reading or not self.player or self.active_page is None:
+            return
+        self.player.set_state(Gst.State.PAUSED)
+        self.paused = True
+        self.set_controls()
+        self.title_widget.set_subtitle(_t("paused"))
+
+    def resume_reading(self) -> None:
+        if not self.reading or not self.player or not self.paused:
+            return
+        self.player.set_state(Gst.State.PLAYING)
+        self.paused = False
+        self.set_controls()
+        page = self.active_page if self.active_page is not None else self.current_page
+        self.title_widget.set_subtitle(
+            _t("reading").format(n=page + 1, total=len(self.pages))
+        )
 
     def stop_reading(self, _button, update_status: bool = True) -> None:
         self.read_generation += 1
@@ -1696,9 +1739,6 @@ class OmadictateApp(Adw.Application):
         self.active_rects = ()
         self.last_highlight_index = None
         self.clear_text_highlight()
-        self.pause_button.set_child(
-            self.button_content("media-playback-pause-symbolic", _t("pause"))
-        )
         if self.highlight_layer:
             self.highlight_layer.queue_draw()
         self.set_controls()
@@ -1716,9 +1756,7 @@ class OmadictateApp(Adw.Application):
         self.active_highlights = []
         self.active_rects = ()
         self.last_highlight_index = None
-        self.pause_button.set_child(
-            self.button_content("media-playback-pause-symbolic", _t("pause"))
-        )
+        self.clear_text_highlight()
         self.set_controls()
         self.title_widget.set_subtitle(_t("finished"))
 
@@ -1727,8 +1765,10 @@ class OmadictateApp(Adw.Application):
             return
         has_doc = bool(self.pages)
         nav = has_doc and not self.reading
-        self.play_button.set_sensitive(has_doc and not self.reading)
-        self.pause_button.set_sensitive(self.reading)
+        # "Read aloud" is the play button: it starts, and it resumes when
+        # paused. Pause and Stop only ever do their own job.
+        self.play_button.set_sensitive(has_doc and (not self.reading or self.paused))
+        self.pause_button.set_sensitive(self.reading and not self.paused)
         self.stop_button.set_sensitive(self.reading)
         self.prev_button.set_sensitive(nav and self.current_page > 0)
         self.next_button.set_sensitive(nav and self.current_page + 1 < len(self.pages))
@@ -1786,6 +1826,9 @@ class OmadictateApp(Adw.Application):
             if getattr(self, "autoplay", False):
                 self.autoplay = False
                 GLib.timeout_add(600, self._autoplay_start)
+            if getattr(self, "focus_entry", False):
+                self.focus_entry = False
+                GLib.timeout_add(300, self._focus_entry)
         elif event == "analysis-ready":
             document_token, page_index, analysis, error = payload
             self.analysis_inflight.discard((document_token, page_index))
@@ -1908,6 +1951,8 @@ def main() -> None:
             app.autoplay = True
         elif arg == "--settings":
             app.start_settings = True
+        elif arg == "--focus-entry":
+            app.focus_entry = True
         elif not arg.startswith("-"):
             app.pending_path = arg
     app.run(None)
