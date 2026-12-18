@@ -6,7 +6,7 @@ An Omarchy bar widget and GTK 4 PDF reader. The popup opens straight into the co
 
 ## Demo
 
-![Omadictate reading a PDF aloud with the bar popup and the full window](media/demo.mp4)
+https://github.com/user-attachments/assets/e08276bd-f1e6-4e12-95f6-165311052cbe
 
 Based on [Neotech3000/omadictate-pdf-reader](https://github.com/Neotech3000/omadictate-pdf-reader) by Enoch Lawrence (AGPL-3.0-or-later). This fork keeps the original history and adds an independent reader UI, a text-only bar popup, per-book reading memory and progress tracking.
 
