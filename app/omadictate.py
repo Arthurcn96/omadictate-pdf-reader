@@ -402,6 +402,7 @@ class OmadictateApp(Adw.Application):
         self.page_paragraphs: list[int] = []
         self.current_paragraph = 0
         self.current_word = 0
+        self.current_text_word_index: int | None = None
 
         self.events: queue.Queue[tuple[str, object]] = queue.Queue()
         self.read_generation = 0
@@ -1860,6 +1861,7 @@ class OmadictateApp(Adw.Application):
             self.page_paragraphs.append(phrase_paragraph)
             self.text_phrases.append({"words": display, "placeholder": False})
         self.active_phrase_index = 0
+        self.current_text_word_index = None
         self.render_lyrics()
 
     def token_start_for_word(self, word_index: int) -> int:
@@ -1951,6 +1953,7 @@ class OmadictateApp(Adw.Application):
                 label.add_css_class("near" if abs(offset) == 1 else "far")
 
     def clear_text_highlight(self) -> None:
+        self.current_text_word_index = None
         if self.active_word_indices:
             self.active_word_indices = set()
             self.render_lyrics()
@@ -1979,6 +1982,7 @@ class OmadictateApp(Adw.Application):
             self.text_token_index[start_index + k][2]
             for k in range(len(tokens))
         }
+        self.current_text_word_index = min(self.active_word_indices) if self.active_word_indices else None
         if render:
             self.render_lyrics()
 
@@ -2362,18 +2366,6 @@ class OmadictateApp(Adw.Application):
         if active_index is None:
             return GLib.SOURCE_CONTINUE
         highlight = self.active_highlights[active_index]
-        word_index = self.highlight_word_index(highlight)
-        if word_index is not None:
-            self.current_word = word_index
-            tokens = _tokens(highlight.text)
-            if tokens:
-                match = self.find_token_start(tokens)
-                if match is not None:
-                    self.text_cursor = match + len(tokens)
-            paragraph = self.paragraph_for_word.get(word_index)
-            if paragraph is not None and paragraph != self.current_paragraph:
-                self.current_paragraph = paragraph
-                self.save_reading_position()
         if self.view_mode == "pdf":
             self.active_rects = highlight.rects
             if self.highlight_layer:
@@ -2381,33 +2373,32 @@ class OmadictateApp(Adw.Application):
             self.keep_active_in_view(highlight.rects)
         else:
             self.apply_text_highlight(highlight.text)
+        word_index = self.current_text_word_index
+        if self.view_mode == "pdf" and word_index is None:
+            tokens = _tokens(highlight.text)
+            if tokens:
+                match = self.find_token_start(tokens, self.text_cursor)
+                if match is not None:
+                    self.text_cursor = match + len(tokens)
+                    word_index = self.text_token_index[match][2]
+        if word_index is not None:
+            self.current_word = word_index
+            paragraph = self.paragraph_for_word.get(word_index)
+            if paragraph is not None and paragraph != self.current_paragraph:
+                self.current_paragraph = paragraph
+                self.save_reading_position()
         return GLib.SOURCE_CONTINUE
 
-    def find_token_start(self, tokens: list[str]) -> int | None:
+    def find_token_start(self, tokens: list[str], from_index: int = 0) -> int | None:
         if not self.text_token_index or not tokens:
             return None
         last_start = len(self.text_token_index) - len(tokens)
-        for start in range(0, last_start + 1):
+        for start in range(max(0, from_index), last_start + 1):
             if all(
                 self.text_token_index[start + k][0] == tokens[k]
                 for k in range(len(tokens))
             ):
                 return start
-        return None
-
-    def highlight_word_index(self, highlight: TimedHighlight) -> int | None:
-        if not self.text_token_index:
-            return None
-        tokens = _tokens(highlight.text)
-        if not tokens:
-            return None
-        last_start = len(self.text_token_index) - len(tokens)
-        for start in range(0, last_start + 1):
-            if all(
-                self.text_token_index[start + k][0] == tokens[k]
-                for k in range(len(tokens))
-            ):
-                return self.text_token_index[start][2]
         return None
 
     def on_play_clicked(self, *_args) -> None:

@@ -323,6 +323,9 @@ class Bridge:
             start_word = self.paragraph_first_word[index]
         self.resume_paragraph = 0
         self.current_paragraph = self.paragraph_for_word.get(start_word, 0)
+        self.text_cursor = self.token_start_for_word(start_word)
+        self.active_words = set()
+        self.active_word_index = None
         words = full_words[start_word:]
         text = " ".join(word.text for word in words)
         if not text.strip():
