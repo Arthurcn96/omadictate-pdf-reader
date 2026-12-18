@@ -484,6 +484,10 @@ class Bridge:
             if item.start <= seconds < item.end:
                 active_index = index
                 break
+        if active_index is None and seconds >= self.active_highlights[-1].end:
+            # Boundaries arrive in bursts; keep the last spoken word lit while
+            # playback is ahead of the boundary stream.
+            active_index = len(self.active_highlights) - 1
         if active_index == self.last_highlight_index:
             return
         self.last_highlight_index = active_index

@@ -2360,6 +2360,12 @@ class OmadictateApp(Adw.Application):
             if item.start <= seconds < item.end:
                 active_index = index
                 break
+        if active_index is None and seconds >= self.active_highlights[-1].end:
+            # The voice boundaries arrive in bursts, so playback can run past
+            # the last boundary we have seen before the next one lands. Hold
+            # the last spoken word instead of leaving a stale one from
+            # earlier in the page on screen.
+            active_index = len(self.active_highlights) - 1
         if active_index == self.last_highlight_index:
             return GLib.SOURCE_CONTINUE
         self.last_highlight_index = active_index
