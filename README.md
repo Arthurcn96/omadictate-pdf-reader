@@ -1,8 +1,10 @@
 # Omadictate PDF reader
 
-An Omarchy bar widget and GTK 4 PDF reader. The popup opens straight into the compact text-only reader with the last book on its saved page; the full window also shows the PDF pages. It offers ten Microsoft Edge neural voices, live word/sentence highlighting, and chart/figure and line-number skip filters.
+An Omarchy bar widget and GTK 4 PDF reader. The popup opens straight into the compact text-only reader with the last book on its saved paragraph; the full window also shows the PDF pages. It offers ten Microsoft Edge neural voices, live word/sentence highlighting, a five-word live reading ticker in the bar, and chart/figure and line-number skip filters.
 
 <p align="center"><img src="preview.png" alt="Omadictate PDF reader app icon" width="256"></p>
+
+Based on [Neotech3000/omadictate-pdf-reader](https://github.com/Neotech3000/omadictate-pdf-reader) by Enoch Lawrence (AGPL-3.0-or-later). This fork keeps the original history and adds an independent reader UI, a text-only bar popup, per-book reading memory and progress tracking.
 
 The app uses the supplied `app-icon-for-omadictate.jpg`, cropped to a square PNG for desktop icon compatibility.
 
@@ -11,10 +13,10 @@ The app uses the supplied `app-icon-for-omadictate.jpg`, cropped to a square PNG
 The plugin repository contains the launcher; the separate installer sets up the desktop app and its Python environment. The plugin manager does **not** run install scripts.
 
 ```bash
-omarchy plugin add https://github.com/Neotech3000/omadictate-pdf-reader.git
-cd ~/.config/omarchy/plugins/neotech3000.omadictate-pdf-reader
+omarchy plugin add https://github.com/Arthurcn96/omadictate-pdf-reader.git
+cd ~/.config/omarchy/plugins/arthurcn96.omadictate
 ./install.sh
-omarchy plugin enable neotech3000.omadictate-pdf-reader
+omarchy plugin enable arthurcn96.omadictate
 ```
 
 Click the book icon in the Omarchy bar to open the small text-only reader popup, or right-click it (or use the **Open app** button) for the full window. You can also search for **Omadictate PDF reader** in the app launcher. The app installer is user-local and does not use `sudo`.
@@ -31,6 +33,7 @@ Omarchy supplies GTK 4, PyGObject, and GStreamer. MP3 playback needs the GStream
 - Embedded PDF viewer with word or sentence highlights and five highlight colors. Switching between PDF and text keeps the same audio playing.
 - Opens PDFs immediately and extracts page layout in the background, starting with the current page. OCR runs only when a page needs it, at reduced CPU priority to help avoid audio underruns.
 - The bar popup stays open in the text view and keeps reading when closed; the full app has the PDF view, settings, and library folders.
+- The last book reopens on launch at the remembered paragraph, with a Kindle-style progress bar, page x/y and percentage, and a Continue reading block in the library.
 - Optional **Charts / figures** and **Line numbers** skip filters. Ordinary numbered lists are intended to remain intact.
 - Uses the active Omarchy theme and the system GTK font settings.
 
@@ -43,12 +46,18 @@ Layout detection and PDF rendering happen locally. For online neural speech, the
 ## Remove
 
 ```bash
-cd ~/.config/omarchy/plugins/neotech3000.omadictate-pdf-reader
+cd ~/.config/omarchy/plugins/arthurcn96.omadictate
 ./uninstall.sh
-omarchy plugin remove neotech3000.omadictate-pdf-reader
+omarchy plugin remove arthurcn96.omadictate
 ```
 
 ## Development
+
+Run the reader straight from the checkout with its private virtualenv:
+
+```bash
+./run.sh path/to/book.pdf
+```
 
 Validate the Omarchy manifest with:
 

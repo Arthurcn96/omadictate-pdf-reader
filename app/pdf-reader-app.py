@@ -28,7 +28,7 @@ from pdf_read_aloud_engine import (
 )
 
 
-APP_ID = "io.github.neotech3000.omadictatepdfreader"
+APP_ID = "io.github.arthurcn96.omadictate"
 THEME_COLORS = Path.home() / ".local/state/omarchy/current/theme/colors.toml"
 
 VOICES = (

@@ -40,9 +40,9 @@ from pdf_read_aloud_engine import (
     stream_page,
 )
 
-APP_ID = "io.github.neotech3000.omadictatepdfreader"
+APP_ID = "io.github.arthurcn96.omadictate"
 
-DOMAIN = "io.github.neotech3000.omadictatepdfreader"
+DOMAIN = "io.github.arthurcn96.omadictate"
 CONFIG_DIR = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config")) / "omadictate"
 STATE_DIR = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "omadictate"
 STATE_FILE = STATE_DIR / "state.json"

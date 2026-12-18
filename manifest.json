@@ -1,12 +1,12 @@
 {
   "schemaVersion": 1,
-  "id": "neotech3000.omadictate-pdf-reader",
+  "id": "arthurcn96.omadictate",
   "name": "Omadictate PDF reader",
   "version": "2.0.0",
-  "author": "Enoch Lawrence",
+  "author": "Arthur CN96",
   "license": "AGPL-3.0-or-later",
-  "repository": "https://github.com/Neotech3000/omadictate-pdf-reader",
-  "homepage": "https://github.com/Neotech3000/omadictate-pdf-reader",
+  "repository": "https://github.com/Arthurcn96/omadictate-pdf-reader",
+  "homepage": "https://github.com/Arthurcn96/omadictate-pdf-reader",
   "description": "Omadictate PDF reader: a focused GTK PDF/text reader with neural narration, plus a bar popup that reads the last book aloud in the compact lyric text view.",
   "kinds": [
     "bar-widget"

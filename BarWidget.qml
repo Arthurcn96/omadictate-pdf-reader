@@ -8,7 +8,7 @@ import qs.Ui
 
 BarWidget {
   id: root
-  moduleName: "neotech3000.omadictate-pdf-reader"
+  moduleName: "arthurcn96.omadictate"
 
   readonly property string homeDir: Quickshell.env("HOME") || ""
   readonly property color popupText: Commons.Color.popups.text
