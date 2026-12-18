@@ -4,6 +4,10 @@ An Omarchy bar widget and GTK 4 PDF reader. The popup opens straight into the co
 
 <p align="center"><img src="preview.png" alt="Omadictate PDF reader app icon" width="256"></p>
 
+## Demo
+
+![Omadictate reading a PDF aloud with the bar popup and the full window](media/demo.mp4)
+
 Based on [Neotech3000/omadictate-pdf-reader](https://github.com/Neotech3000/omadictate-pdf-reader) by Enoch Lawrence (AGPL-3.0-or-later). This fork keeps the original history and adds an independent reader UI, a text-only bar popup, per-book reading memory and progress tracking.
 
 The app uses the supplied `app-icon-for-omadictate.jpg`, cropped to a square PNG for desktop icon compatibility.
@@ -25,6 +29,8 @@ Click the book icon in the Omarchy bar to open the small text-only reader popup,
 
 Omarchy supplies GTK 4, PyGObject, and GStreamer. MP3 playback needs the GStreamer good plugins. Install `tesseract` for OCR on scanned PDFs; without it, text-based PDFs still work. Python package dependencies are installed into a private virtual environment.
 
+![The Omadictate library with the continue reading block and per-book progress](media/demo-library.png)
+
 ## Features
 
 - Ten curated US and UK neural voices in a dropdown.
@@ -36,6 +42,8 @@ Omarchy supplies GTK 4, PyGObject, and GStreamer. MP3 playback needs the GStream
 - The last book reopens on launch at the remembered paragraph, with a Kindle-style progress bar, page x/y and percentage, and a Continue reading block in the library.
 - Optional **Charts / figures** and **Line numbers** skip filters. Ordinary numbered lists are intended to remain intact.
 - Uses the active Omarchy theme and the system GTK font settings.
+
+![The settings sidebar with voice, speed, highlight color and skip filters](media/demo-config.png)
 
 Layout analysis is local. It looks for image/vector regions and figure captions, plus numeric columns aligned at the page margin. It is heuristic: unusual layouts may not be classified correctly. Skipping charts removes detected chart-area text and captions; it cannot interpret or summarize a graph.
 
